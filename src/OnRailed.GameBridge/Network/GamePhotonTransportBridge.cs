@@ -18,6 +18,7 @@ namespace OnRailed.GameBridge.Network
         private static RuntimeSession _session;
         private static IModLogger _logger;
 
+        private readonly Type _photonTransportType;
         private readonly MethodInfo _getTransportMethod;
         private readonly MethodInfo _isHostMethod;
         private readonly MethodInfo _getLocalPeerIdMethod;
@@ -30,6 +31,7 @@ namespace OnRailed.GameBridge.Network
 
         private GamePhotonTransportBridge(SymbolBindingManager symbols)
         {
+            _photonTransportType = symbols.ResolveType(SymbolKeys.Types.PhotonTransport);
             _getTransportMethod = symbols.ResolveMethod(SymbolKeys.Methods.GameGetTransport);
             _isHostMethod = symbols.ResolveMethod(SymbolKeys.Methods.PhotonIsHost);
             _getLocalPeerIdMethod = symbols.ResolveMethod(SymbolKeys.Methods.PhotonGetLocalPeerId);
@@ -92,6 +94,7 @@ namespace OnRailed.GameBridge.Network
 
             essentialOk = eventOk &&
                           disconnectOk &&
+                          adapter._photonTransportType != null &&
                           adapter._getTransportMethod != null &&
                           adapter._isHostMethod != null &&
                           adapter._getLocalPeerIdMethod != null &&
@@ -218,10 +221,13 @@ namespace OnRailed.GameBridge.Network
 
         private object GetTransportInstance()
         {
-            if (_getTransportMethod == null) return null;
+            if (_getTransportMethod == null || _photonTransportType == null) return null;
             try
             {
-                return _getTransportMethod.Invoke(null, null);
+                object instance = _getTransportMethod.Invoke(null, null);
+                return instance != null && _photonTransportType.IsInstanceOfType(instance)
+                    ? instance
+                    : null;
             }
             catch
             {

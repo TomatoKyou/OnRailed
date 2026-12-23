@@ -95,14 +95,16 @@ namespace OnRailed.GameBridge.Persistence
                 patched++;
             }
 
-            // 4. Direct encrypted stream open (Replay viewer O.OH::A(string) & standalone N.NA::a(string))
+            // 4. Direct encrypted stream open for replays (Replay viewer O.OH::A(string))
+            // Note: World saves (*.sav) are validated & rebound exclusively in OnSessionLoaderBuildWorldPrefix
+            // so missing/corrupt sidecars follow the native SessionLoader abort + popup UI path.
             bool openStreamOk = MethodLookup.TryPatch(
                 harmony,
                 symbols.ResolveMethod(SymbolKeys.Methods.SaveOpenStream),
                 prefix: new HarmonyMethod(typeof(SaveSidecarHooks), nameof(OnSaveOpenStreamPrefix)),
                 postfix: null,
                 logger,
-                "SaveSidecar: " + symbols.DescribeMethod(SymbolKeys.Methods.SaveOpenStream) + " [validate & rebind *.rep/*.sav sidecar on stream open]");
+                "SaveSidecar: " + symbols.DescribeMethod(SymbolKeys.Methods.SaveOpenStream) + " [validate & rebind *.rep sidecar on stream open]");
             if (openStreamOk) patched++;
 
             // 5. SessionLoader lifecycle: reset IDs on fresh local game, halt state machine on abort, validate & rebind BEFORE new j.jc()
@@ -160,9 +162,15 @@ namespace OnRailed.GameBridge.Persistence
 
         private static void OnWriteEncryptedSavePostfix(string __2, bool __result)
         {
-            // Only emit sidecars when at least one "both" gameplay mod is active
-            if (!__result || _session == null || !_session.HasAnyBothMods || !IsWorldSaveRelativePath(__2))
+            if (!__result || _session == null || !IsWorldSaveRelativePath(__2))
             {
+                return;
+            }
+
+            if (!_session.HasAnyBothMods)
+            {
+                // Clean up any stale sidecar left from an earlier modded save in the same slot
+                DeleteSidecarForRelativePath(__2, "overwritten without active gameplay mods");
                 return;
             }
 
@@ -171,8 +179,14 @@ namespace OnRailed.GameBridge.Persistence
 
         private static void OnStorageWriteBytesPostfix(string __0)
         {
-            if (_session == null || !_session.HasAnyBothMods || !IsReplayRelativePath(__0))
+            if (_session == null || !IsReplayRelativePath(__0))
             {
+                return;
+            }
+
+            if (!_session.HasAnyBothMods)
+            {
+                DeleteSidecarForRelativePath(__0, "replay overwritten without active gameplay mods");
                 return;
             }
 
@@ -195,22 +209,7 @@ namespace OnRailed.GameBridge.Persistence
                 return;
             }
 
-            try
-            {
-                string targetFile = TryResolveSafeStoragePath(__0);
-                if (targetFile == null) return;
-
-                string sidecarPath = SaveSidecarMetadata.GetSidecarPath(targetFile);
-                if (File.Exists(sidecarPath))
-                {
-                    File.Delete(sidecarPath);
-                    _logger?.Info("SaveSidecar: Removed deleted file's sidecar '" + sidecarPath + "'.");
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger?.Warn("SaveSidecar: Failed deleting sidecar for '" + __0 + "': " + ex.Message);
-            }
+            DeleteSidecarForRelativePath(__0, "parent file deleted");
         }
 
         private static void OnSaveOpenStreamPrefix(string __0)
@@ -220,7 +219,8 @@ namespace OnRailed.GameBridge.Persistence
                 return;
             }
 
-            if (!IsWorldSaveRelativePath(__0) && !IsReplayRelativePath(__0))
+            // World saves (*.sav) are validated in OnSessionLoaderBuildWorldPrefix so abort transitions cleanly to MainMenu + popup.
+            if (!IsReplayRelativePath(__0))
             {
                 return;
             }
@@ -231,26 +231,35 @@ namespace OnRailed.GameBridge.Persistence
             string sidecarPath = SaveSidecarMetadata.GetSidecarPath(fullPath);
             if (!File.Exists(sidecarPath))
             {
-                if (IsReplayRelativePath(__0))
-                {
-                    _session.IdMapping.ResetToDefaults();
-                }
+                _session.IdMapping.ResetToDefaults();
                 return;
             }
 
-            SaveSidecarMetadata sidecar = SaveSidecarMetadata.Load(sidecarPath);
+            SaveSidecarMetadata sidecar;
+            try
+            {
+                sidecar = SaveSidecarMetadata.Load(sidecarPath);
+            }
+            catch (Exception ex)
+            {
+                string corruptReason = "Corrupt replay sidecar '" + Path.GetFileName(sidecarPath) + "': " + ex.Message;
+                _logger?.Error("SaveSidecar: Aborted opening replay '" + __0 + "' — " + corruptReason);
+                _session.EventBus.Publish(new SaveLoadAbortedEvent(__0, corruptReason, new string[0]));
+                throw new InvalidDataException(corruptReason, ex);
+            }
+
             if (!_session.IdMapping.ApplySaveSidecar(
                 sidecar,
                 _session.InitializedModMetadata,
                 out string errorReason,
                 out List<string> missingMods))
             {
-                _logger?.Error("SaveSidecar: Aborted opening '" + __0 + "' — " + errorReason);
+                _logger?.Error("SaveSidecar: Aborted opening replay '" + __0 + "' — " + errorReason);
                 _session.EventBus.Publish(new SaveLoadAbortedEvent(__0, errorReason, missingMods));
                 throw new InvalidDataException(errorReason);
             }
 
-            _logger?.Info("SaveSidecar: Applied sidecar ID table from '" + sidecarPath + "' prior to stream deserialization.");
+            _logger?.Info("SaveSidecar: Applied replay sidecar ID table from '" + sidecarPath + "' prior to stream deserialization.");
         }
 
         private static void OnSessionLoaderCtorPostfix(object __2)
@@ -390,7 +399,12 @@ namespace OnRailed.GameBridge.Persistence
                     try
                     {
                         object transport = _getTransportMethod.Invoke(null, null);
-                        if (transport != null) _transportDisconnectMethod.Invoke(transport, null);
+                        if (transport != null &&
+                            _transportDisconnectMethod.DeclaringType != null &&
+                            _transportDisconnectMethod.DeclaringType.IsInstanceOfType(transport))
+                        {
+                            _transportDisconnectMethod.Invoke(transport, null);
+                        }
                     }
                     catch { }
                 }
@@ -426,6 +440,26 @@ namespace OnRailed.GameBridge.Persistence
             catch (Exception ex)
             {
                 _logger?.Warn("SaveSidecar: Could not complete native UI abort transition: " + ex.Message);
+            }
+        }
+
+        private static void DeleteSidecarForRelativePath(string relativePath, string reason)
+        {
+            try
+            {
+                string targetFile = TryResolveSafeStoragePath(relativePath);
+                if (targetFile == null) return;
+
+                string sidecarPath = SaveSidecarMetadata.GetSidecarPath(targetFile);
+                if (File.Exists(sidecarPath))
+                {
+                    File.Delete(sidecarPath);
+                    _logger?.Info("SaveSidecar: Removed stale sidecar '" + sidecarPath + "' (" + reason + ").");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn("SaveSidecar: Failed deleting sidecar for '" + relativePath + "': " + ex.Message);
             }
         }
 

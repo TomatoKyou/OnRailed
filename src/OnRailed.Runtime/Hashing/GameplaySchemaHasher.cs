@@ -274,16 +274,16 @@ namespace OnRailed.Runtime.Hashing
             DirectoryInfo cur = dir;
             while (cur != null)
             {
-                if ((cur.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    return true;
-                }
                 if (string.Equals(
                     cur.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                     stopAtModRoot,
                     StringComparison.OrdinalIgnoreCase))
                 {
                     break;
+                }
+                if ((cur.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
                 }
                 cur = cur.Parent;
             }

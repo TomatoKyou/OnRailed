@@ -795,6 +795,68 @@ namespace OnRailed.Runtime.Tests
                     BuildFrozenRegs(),
                     new[] { MakeMod("industrial_rails", clientModDir, ModEnvironment.Both) });
                 Assert(hostHash != tamperedDataHash, "Changing assets/data/*.json must alter GameplaySchemaHash.");
+
+                // Regression: Mod root itself being an NTFS junction (e.g. Vortex/r2modman/mklink /J) MUST still hash assets/data/*.json identically!
+                string junctionModDir = Path.Combine(tempDir, "host_mod_junction");
+                using (var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = "/c mklink /J \"" + junctionModDir + "\" \"" + hostModDir + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                }))
+                {
+                    proc.WaitForExit(5000);
+                    Assert(proc.ExitCode == 0 && Directory.Exists(junctionModDir), "Failed to create NTFS junction for test.");
+                }
+
+                try
+                {
+                    string junctionHash = GameplaySchemaHasher.ComputeHex(
+                        BuildFrozenRegs(),
+                        new[] { MakeMod("industrial_rails", junctionModDir, ModEnvironment.Both) });
+                    Assert(junctionHash == hostHash,
+                        "Junctioned mod root must produce the exact same GameplaySchemaHash as regular directory (" +
+                        junctionHash + " vs " + hostHash + ").");
+
+                    // Meanwhile, a junction INSIDE assets/data/ pointing outside MUST still be ignored!
+                    string outsideDir = Path.Combine(tempDir, "outside_secret");
+                    Directory.CreateDirectory(outsideDir);
+                    File.WriteAllText(Path.Combine(outsideDir, "secret.json"), "{\"escape\":true}\n");
+                    string innerJunction = Path.Combine(hostModDir, "assets", "data", "linked_sub");
+                    using (var proc2 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/c mklink /J \"" + innerJunction + "\" \"" + outsideDir + "\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    }))
+                    {
+                        proc2.WaitForExit(5000);
+                        Assert(proc2.ExitCode == 0, "Failed to create inner NTFS junction for test.");
+                    }
+
+                    try
+                    {
+                        string withInnerJunctionHash = GameplaySchemaHasher.ComputeHex(
+                            BuildFrozenRegs(),
+                            new[] { MakeMod("industrial_rails", hostModDir, ModEnvironment.Both) });
+                        Assert(withInnerJunctionHash == hostHash,
+                            "Reparse point inside assets/data/ must still be excluded from GameplaySchemaHash.");
+                    }
+                    finally
+                    {
+                        try { Directory.Delete(innerJunction, recursive: false); } catch { }
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(junctionModDir, recursive: false); } catch { }
+                }
             }
             finally
             {
