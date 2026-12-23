@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>OnRailed.Bootstrap</AssemblyName>
+    <RootNamespace>OnRailed.Bootstrap</RootNamespace>
+    <Version>0.1.0</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OnRailed.Api\OnRailed.Api.csproj" />
+    <PackageReference Include="HarmonyX" Version="2.10.2" />
+    <PackageReference Include="Mono.Cecil" Version="0.11.4" />
+    <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.Xml" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "poc_hello",
+  "version": "0.1.0",
+  "name": "OnRailed PoC Hello Mod",
+  "description": "Milestone 0 PoC verification mod (g.gS.E() version query & I.In.LoadContent window title hook).",
+  "authors": ["OnRailed"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "main": [
+      "PocHello.PocHelloMod, PocHello.dll"
+    ]
+  },
+  "depends": {
+    "onrailed": ">=0.1.0 <1.0.0",
+    "unrailed": ">=13338815"
+  }
+}
