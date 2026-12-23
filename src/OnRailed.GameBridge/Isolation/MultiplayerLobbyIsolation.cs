@@ -15,7 +15,7 @@ namespace OnRailed.GameBridge.Isolation
 
         private static IModLogger _logger;
 
-        internal static int Install(Harmony harmony, Assembly unrailedPc, IModLogger logger)
+        internal static int Install(Harmony harmony, Assembly unrailedPc, IModLogger logger, out bool essentialOk)
         {
             _logger = logger;
             int patched = 0;
@@ -27,13 +27,14 @@ namespace OnRailed.GameBridge.Isolation
                 "a",
                 isStatic: true,
                 returnType: typeof(string));
-            if (MethodLookup.TryPatch(
+            bool appVerOk = MethodLookup.TryPatch(
                 harmony,
                 appVersionMethod,
                 prefix: null,
                 postfix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(TagAppVersionPostfix)),
                 logger,
-                "LobbyGuard: g.gS::a() [append '" + AppVersionSuffix + "']"))
+                "LobbyGuard: g.gS::a() [append '" + AppVersionSuffix + "']");
+            if (appVerOk)
             {
                 patched++;
             }
@@ -45,13 +46,14 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(bool),
                 typeof(string), typeof(string));
-            if (MethodLookup.TryPatch(
+            bool photonInitOk = MethodLookup.TryPatch(
                 harmony,
                 photonInit,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(TagPhotonInitAppVersionPrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::A(string, string) [enforce appVersion suffix]"))
+                "LobbyGuard: a.aP::A(string, string) [enforce appVersion suffix]");
+            if (photonInitOk)
             {
                 patched++;
             }
@@ -64,13 +66,14 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(bool),
                 typeof(string), typeof(bool), typeof(int), typeof(int), typeof(int), typeof(int));
-            if (MethodLookup.TryPatch(
+            bool joinCreateOk = MethodLookup.TryPatch(
                 harmony,
                 joinOrCreate,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(PrefixRoomNamePrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::A(opJoinOrCreateRoom)"))
+                "LobbyGuard: a.aP::A(opJoinOrCreateRoom)");
+            if (joinCreateOk)
             {
                 patched++;
             }
@@ -82,13 +85,14 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(bool),
                 typeof(string));
-            if (MethodLookup.TryPatch(
+            bool joinOk = MethodLookup.TryPatch(
                 harmony,
                 joinRoom,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(PrefixRoomNamePrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::a(opJoinRoom)"))
+                "LobbyGuard: a.aP::a(opJoinRoom)");
+            if (joinOk)
             {
                 patched++;
             }
@@ -137,13 +141,14 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(bool),
                 typeof(string), typeof(bool));
-            if (MethodLookup.TryPatch(
+            bool crossplay2Ok = MethodLookup.TryPatch(
                 harmony,
                 readBool2,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(DisableCrossplaySettingPrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: h.hZ::A(string, bool) [disable crossplay]"))
+                "LobbyGuard: h.hZ::A(string, bool) [disable crossplay]");
+            if (crossplay2Ok)
             {
                 patched++;
             }
@@ -203,7 +208,8 @@ namespace OnRailed.GameBridge.Isolation
                 patched++;
             }
 
-            logger.Info("LobbyGuard: Installed " + patched + " multiplayer isolation patch(es).");
+            essentialOk = appVerOk && photonInitOk && joinCreateOk && joinOk && crossplay2Ok;
+            logger.Info("LobbyGuard: Installed " + patched + " multiplayer isolation patch(es) (essentialOk=" + essentialOk + ").");
             return patched;
         }
 

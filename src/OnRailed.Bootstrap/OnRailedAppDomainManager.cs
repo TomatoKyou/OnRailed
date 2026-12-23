@@ -26,6 +26,8 @@ namespace OnRailed.Bootstrap
             catch (Exception ex)
             {
                 BootstrapLog.Error("Bootstrap", "Failed during InitializeNewDomain.", ex);
+                BootstrapLog.FlushFallback(ex);
+                Environment.Exit(1);
             }
         }
     }

@@ -14,7 +14,7 @@ namespace OnRailed.GameBridge.Isolation
         private static IModLogger _logger;
         private static string _localLogsDir;
 
-        internal static int Install(Harmony harmony, RuntimeSession session, Assembly unrailedPc, IModLogger logger)
+        internal static int Install(Harmony harmony, RuntimeSession session, Assembly unrailedPc, IModLogger logger, out bool essentialOk)
         {
             _session = session;
             _logger = logger;
@@ -32,13 +32,14 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: true,
                 returnType: typeof(void),
                 typeof(string), typeof(bool), typeof(List<string>));
-            if (MethodLookup.TryPatch(
+            essentialOk = MethodLookup.TryPatch(
                 harmony,
                 launchDumper,
                 prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(BlockCrashDumperPrefix)),
                 postfix: null,
                 logger,
-                "CrashGuard: K.KI::A(string, bool, List<string>) [block UnrailedCrashDumper upload]"))
+                "CrashGuard: K.KI::A(string, bool, List<string>) [block UnrailedCrashDumper upload]");
+            if (essentialOk)
             {
                 patched++;
             }

@@ -40,10 +40,20 @@ namespace OnRailed.GameBridge
 
             // Phase 1 (immediate): CrashGuard, TelemetryGuard, and SaveIsolation
             // (none of these trigger M.Mr..cctor() / FNAPlatform..cctor()).
-            int earlyCount = CrashAndTelemetryIsolation.Install(_harmony, session, unrailedPcAssembly, _logger);
+            int earlyCount = CrashAndTelemetryIsolation.Install(_harmony, session, unrailedPcAssembly, _logger, out bool crashGuardOk);
+            if (!crashGuardOk)
+            {
+                throw new InvalidOperationException("Essential CrashAndTelemetryIsolation (UnrailedCrashDumper block) failed to install.");
+            }
+
             if (session.ShouldIsolateSaves)
             {
-                earlyCount += SaveStorageIsolation.Install(_harmony, _logger);
+                int saveCount = SaveStorageIsolation.Install(_harmony, _logger);
+                if (saveCount == 0)
+                {
+                    throw new InvalidOperationException("Essential SaveStorageIsolation failed to install.");
+                }
+                earlyCount += saveCount;
             }
             else
             {
@@ -109,7 +119,11 @@ namespace OnRailed.GameBridge
             {
                 if (_session.HasAnyActiveMods)
                 {
-                    total += LeaderboardIsolation.Install(_harmony, _unrailedPc, _logger);
+                    total += LeaderboardIsolation.Install(_harmony, _unrailedPc, _logger, out bool leaderboardOk);
+                    if (!leaderboardOk)
+                    {
+                        throw new InvalidOperationException("Essential LeaderboardIsolation failed to install.");
+                    }
                 }
                 else
                 {
@@ -118,7 +132,11 @@ namespace OnRailed.GameBridge
 
                 if (_session.RequiresMultiplayerIsolation)
                 {
-                    total += MultiplayerLobbyIsolation.Install(_harmony, _unrailedPc, _logger);
+                    total += MultiplayerLobbyIsolation.Install(_harmony, _unrailedPc, _logger, out bool lobbyOk);
+                    if (!lobbyOk)
+                    {
+                        throw new InvalidOperationException("Essential MultiplayerLobbyIsolation failed to install.");
+                    }
                 }
                 else
                 {
@@ -129,8 +147,10 @@ namespace OnRailed.GameBridge
             }
             catch (Exception ex)
             {
-                _logger?.Fatal("Unexpected error during deferred GameBridge safety isolation.", ex);
+                _logger?.Fatal("Essential deferred GameBridge safety isolation failed; aborting startup (fail-closed).", ex);
                 _session?.WriteCrashReport("GameBridge.InstallDeferredIsolation", ex);
+                _session?.LogManager.FlushAndClose();
+                Environment.Exit(1);
             }
 
             if (_onDeferredBootReady != null)

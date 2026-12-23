@@ -24,6 +24,7 @@ namespace OnRailed.Runtime.Tests
             Run("SemVersion parsing & precedence", TestSemVersion);
             Run("SemVersionRange matching & prerelease edge cases", TestSemVersionRange);
             Run("ModManifest validation", TestModManifest);
+            Run("ModDiscovery rejections feed resolver", TestModDiscoveryRejections);
             Run("ModDependencyResolver topological sort & suggests", TestResolverTopoAndSuggests);
             Run("ModDependencyResolver soft suggests cycle avoidance", TestResolverSoftSuggestsCycle);
             Run("ModDependencyResolver missing depends & cascade", TestResolverMissingCascade);
@@ -101,6 +102,8 @@ namespace OnRailed.Runtime.Tests
 
             // Prerelease upper-bound & gating rules
             Assert(!SemVersionRange.Parse("^1.0.0").IsSatisfiedBy(SemVersion.Parse("2.0.0-alpha.1")), "^1.0.0 must reject 2.0.0-alpha.1");
+            Assert(!SemVersionRange.Parse("^0.1.0").IsSatisfiedBy(SemVersion.Parse("0.2.0-alpha.1")), "^0.1.0 must reject 0.2.0-alpha.1");
+            Assert(!SemVersionRange.Parse("~1.2.3").IsSatisfiedBy(SemVersion.Parse("1.3.0-rc.1")), "~1.2.3 must reject 1.3.0-rc.1");
             Assert(!SemVersionRange.Parse("1.x").IsSatisfiedBy(SemVersion.Parse("2.0.0-alpha.1")), "1.x must reject 2.0.0-alpha.1");
             Assert(!SemVersionRange.Parse(">=0.1.0 <1.0.0").IsSatisfiedBy(SemVersion.Parse("1.0.0-alpha.1")), ">=0.1.0 <1.0.0 must reject 1.0.0-alpha.1");
             Assert(!SemVersionRange.Parse(">=0.1.0 <1.0.0").IsSatisfiedBy(SemVersion.Parse("0.1.0-alpha.1")), ">=0.1.0 <1.0.0 must reject 0.1.0-alpha.1");
@@ -158,10 +161,57 @@ namespace OnRailed.Runtime.Tests
             }");
             Assert(!partialVer.TryValidate(out _, out _, out _), "Partial mod version 1.2 must fail strict validation.");
 
+            ModManifest emptyEntry = JsonConvert.DeserializeObject<ModManifest>(@"{
+              ""schemaVersion"": 1,
+              ""id"": ""empty_entry"",
+              ""version"": ""1.0.0"",
+              ""entrypoints"": { ""main"": [] }
+            }");
+            Assert(!emptyEntry.TryValidate(out _, out _, out _), "Empty entrypoints.main must fail validation.");
+
+            ModManifest blankEntry = JsonConvert.DeserializeObject<ModManifest>(@"{
+              ""schemaVersion"": 1,
+              ""id"": ""blank_entry"",
+              ""version"": ""1.0.0"",
+              ""entrypoints"": { ""main"": ["" ""] }
+            }");
+            Assert(!blankEntry.TryValidate(out _, out _, out _), "Blank entrypoint spec must fail validation.");
+
             Assert(!ModManifest.IsValidModId("onrailed"), "Reserved id 'onrailed' must fail.");
             Assert(!ModManifest.IsValidModId("unrailed"), "Reserved id 'unrailed' must fail.");
             Assert(!ModManifest.IsValidModId("InvalidCaps"), "Uppercase id must fail.");
             Assert(ModManifest.IsValidModId("mod_a1"), "Valid id failed.");
+        }
+
+        private static void TestModDiscoveryRejections()
+        {
+            string tempMods = Path.Combine(Path.GetTempPath(), "onrailed_disc_test_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempMods, "corrupt_mod"));
+            Directory.CreateDirectory(Path.Combine(tempMods, "bad_entry_mod"));
+            Directory.CreateDirectory(Path.Combine(tempMods, "good_mod"));
+
+            try
+            {
+                File.WriteAllText(Path.Combine(tempMods, "corrupt_mod", "onrailed.mod.json"), "{ broken json");
+                File.WriteAllText(Path.Combine(tempMods, "bad_entry_mod", "onrailed.mod.json"),
+                    @"{ ""schemaVersion"": 1, ""id"": ""bad_entry_mod"", ""version"": ""1.0.0"", ""entrypoints"": { ""main"": [] } }");
+                File.WriteAllText(Path.Combine(tempMods, "good_mod", "onrailed.mod.json"),
+                    @"{ ""schemaVersion"": 1, ""id"": ""good_mod"", ""version"": ""1.0.0"", ""entrypoints"": { ""main"": [""Good.Mod, Good.dll""] } }");
+
+                ModDiscoveryResult discovery = ModDiscovery.DiscoverWithRejections(tempMods, null);
+                ModResolutionResult res = ModDependencyResolver.Resolve(
+                    discovery.DiscoveredMods,
+                    SemVersion.Parse("0.1.0"),
+                    SemVersion.Parse("13338815"),
+                    discovery.RejectedMods);
+
+                Assert(res.OrderedMods.Count == 1 && res.OrderedMods[0].Metadata.Id == "good_mod", "Expected only good_mod ordered.");
+                Assert(res.RejectedMods.Count == 2, "Expected 2 rejected manifests from discovery, got " + res.RejectedMods.Count);
+            }
+            finally
+            {
+                try { Directory.Delete(tempMods, recursive: true); } catch { }
+            }
         }
 
         private static DiscoveredMod MakeMod(

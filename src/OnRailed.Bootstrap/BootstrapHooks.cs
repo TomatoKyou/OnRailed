@@ -288,6 +288,8 @@ namespace OnRailed.Bootstrap
                 {
                     session.CreateLogger("Bootstrap").Fatal("Failed during GameBridge initialization.", ex);
                     session.WriteCrashReport("Bootstrap.BootRuntime", ex);
+                    session.LogManager.FlushAndClose();
+                    Environment.Exit(1);
                 }
             }
             catch (StrictModLoadException ex)
@@ -298,6 +300,7 @@ namespace OnRailed.Bootstrap
             catch (Exception ex)
             {
                 BootstrapLog.FlushFallback(ex);
+                Environment.Exit(1);
             }
         }
 

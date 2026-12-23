@@ -10,10 +10,12 @@ namespace OnRailed.GameBridge.Isolation
     {
         private static IModLogger _logger;
 
-        internal static int Install(Harmony harmony, Assembly unrailedPc, IModLogger logger)
+        internal static int Install(Harmony harmony, Assembly unrailedPc, IModLogger logger, out bool essentialOk)
         {
             _logger = logger;
             int patched = 0;
+            bool highOk = false;
+            bool rawOk = false;
 
             // 1. M.Mr::A(string, L.LO, bool) -> Task<bool> (high-level replay/leaderboard upload)
             Type loType = unrailedPc.GetType("L.LO", throwOnError: false);
@@ -26,13 +28,14 @@ namespace OnRailed.GameBridge.Isolation
                     isStatic: false,
                     returnType: typeof(Task<bool>),
                     typeof(string), loType, typeof(bool));
-                if (MethodLookup.TryPatch(
+                highOk = MethodLookup.TryPatch(
                     harmony,
                     uploadReplayHigh,
                     prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockTaskBoolPrefix)),
                     postfix: null,
                     logger,
-                    "LeaderboardGuard: M.Mr::A(string, L.LO, bool) [block replay/leaderboard upload]"))
+                    "LeaderboardGuard: M.Mr::A(string, L.LO, bool) [block replay/leaderboard upload]");
+                if (highOk)
                 {
                     patched++;
                 }
@@ -50,13 +53,14 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(string),
                 typeof(string), typeof(string), typeof(string), typeof(byte[]));
-            if (MethodLookup.TryPatch(
+            rawOk = MethodLookup.TryPatch(
                 harmony,
                 uploadReplayRaw,
                 prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockStringReturnPrefix)),
                 postfix: null,
                 logger,
-                "LeaderboardGuard: M.Mr::A(string, string, string, byte[]) [block /uploadReplay POST]"))
+                "LeaderboardGuard: M.Mr::A(string, string, string, byte[]) [block /uploadReplay POST]");
+            if (rawOk)
             {
                 patched++;
             }
@@ -97,6 +101,7 @@ namespace OnRailed.GameBridge.Isolation
                 patched++;
             }
 
+            essentialOk = highOk && rawOk;
             return patched;
         }
 

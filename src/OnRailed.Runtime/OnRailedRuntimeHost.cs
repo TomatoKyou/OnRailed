@@ -117,12 +117,20 @@ namespace OnRailed.Runtime
                     continue;
                 }
 
-                List<string> mainEntries = mod.Manifest.Entrypoints != null ? mod.Manifest.Entrypoints.Main : null;
-                if (mainEntries == null || mainEntries.Count == 0)
+                if (mod.Manifest.Entrypoints == null)
                 {
-                    logger.Warn("Mod '" + modId + "' declares no entrypoints.main (treated as library/asset-only mod).");
+                    logger.Info("Mod '" + modId + "' declares no entrypoints block (treated as library/asset-only mod).");
                     initializedMetadata.Add(mod.Metadata);
                     session.SetInitializedMods(initializedMetadata);
+                    continue;
+                }
+
+                List<string> mainEntries = mod.Manifest.Entrypoints.Main;
+                if (mainEntries == null || mainEntries.Count == 0)
+                {
+                    failedModIds.Add(modId);
+                    logger.Error("Skipping mod '" + modId + "' because entrypoints.main is empty.");
+                    CheckStrictAbort(session, logger, modId);
                     continue;
                 }
 

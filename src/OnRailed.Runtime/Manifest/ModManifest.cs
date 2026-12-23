@@ -84,6 +84,34 @@ namespace OnRailed.Runtime.Manifest
             if (!ValidateRangeDictionary("suggests", Suggests, out error)) return false;
             if (!ValidateRangeDictionary("breaks", Breaks, out error)) return false;
 
+            if (Entrypoints != null)
+            {
+                if (Entrypoints.Main == null || Entrypoints.Main.Count == 0)
+                {
+                    error = "Manifest declares 'entrypoints' with an empty 'main' list for mod '" + Id + "'.";
+                    return false;
+                }
+
+                for (int i = 0; i < Entrypoints.Main.Count; i++)
+                {
+                    string spec = Entrypoints.Main[i];
+                    if (string.IsNullOrWhiteSpace(spec))
+                    {
+                        error = "Empty or whitespace entrypoint spec in 'entrypoints.main' for mod '" + Id + "'.";
+                        return false;
+                    }
+
+                    int comma = spec.IndexOf(',');
+                    if (comma <= 0 || comma == spec.Length - 1 ||
+                        string.IsNullOrWhiteSpace(spec.Substring(0, comma)) ||
+                        string.IsNullOrWhiteSpace(spec.Substring(comma + 1)))
+                    {
+                        error = "Invalid entrypoint spec '" + spec + "' in 'entrypoints.main' for mod '" + Id + "' (expected 'Type, Assembly.dll').";
+                        return false;
+                    }
+                }
+            }
+
             return true;
         }
 
