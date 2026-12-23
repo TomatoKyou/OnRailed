@@ -82,16 +82,19 @@ namespace OnRailed.Runtime.Events
                 throw new ArgumentOutOfRangeException(nameof(priority), "Invalid EventPriority value.");
             }
 
-            var entry = new SubscriptionEntry(
-                typeof(TEvent),
-                modId,
-                priority,
-                Interlocked.Increment(ref _nextSequence),
-                handler,
-                evt => handler((TEvent)evt));
-
+            SubscriptionEntry entry;
             lock (_sync)
             {
+                ModCircuitState circuitState = GetOrCreateCircuitStateLocked(modId);
+                entry = new SubscriptionEntry(
+                    typeof(TEvent),
+                    modId,
+                    priority,
+                    Interlocked.Increment(ref _nextSequence),
+                    handler,
+                    evt => handler((TEvent)evt),
+                    circuitState);
+
                 SubscriptionEntry[] current = _subscriptions.TryGetValue(typeof(TEvent), out SubscriptionEntry[] existing)
                     ? existing
                     : new SubscriptionEntry[0];
@@ -218,7 +221,7 @@ namespace OnRailed.Runtime.Events
             for (int i = 0; i < snapshot.Length; i++)
             {
                 SubscriptionEntry entry = snapshot[i];
-                if (entry.IsDisposed || IsCircuitOpenFast(entry.ModId))
+                if (entry.IsDisposed || entry.CircuitState.IsOpen)
                 {
                     continue;
                 }
@@ -272,14 +275,6 @@ namespace OnRailed.Runtime.Events
             }
         }
 
-        private bool IsCircuitOpenFast(string modId)
-        {
-            lock (_sync)
-            {
-                return _circuits.TryGetValue(modId, out ModCircuitState state) && state.IsOpen;
-            }
-        }
-
         private void RecordFault(string modId, Type eventType, Exception ex)
         {
             bool justOpened = false;
@@ -287,12 +282,7 @@ namespace OnRailed.Runtime.Events
 
             lock (_sync)
             {
-                if (!_circuits.TryGetValue(modId, out ModCircuitState state))
-                {
-                    state = new ModCircuitState();
-                    _circuits[modId] = state;
-                }
-
+                ModCircuitState state = GetOrCreateCircuitStateLocked(modId);
                 state.FaultCount++;
                 count = state.FaultCount;
                 if (!state.IsOpen && state.FaultCount >= _maxFaultsPerMod)
@@ -340,10 +330,20 @@ namespace OnRailed.Runtime.Events
             return result;
         }
 
+        private ModCircuitState GetOrCreateCircuitStateLocked(string modId)
+        {
+            if (!_circuits.TryGetValue(modId, out ModCircuitState state))
+            {
+                state = new ModCircuitState();
+                _circuits[modId] = state;
+            }
+            return state;
+        }
+
         private sealed class ModCircuitState
         {
             public int FaultCount;
-            public bool IsOpen;
+            public volatile bool IsOpen;
         }
 
         private sealed class SubscriptionEntry
@@ -357,6 +357,7 @@ namespace OnRailed.Runtime.Events
             public long Sequence { get; }
             public Delegate OriginalDelegate { get; }
             public Action<object> Invoker { get; }
+            public ModCircuitState CircuitState { get; }
             public bool IsDisposed => _disposed;
 
             public SubscriptionEntry(
@@ -365,7 +366,8 @@ namespace OnRailed.Runtime.Events
                 EventPriority priority,
                 long sequence,
                 Delegate originalDelegate,
-                Action<object> invoker)
+                Action<object> invoker,
+                ModCircuitState circuitState)
             {
                 EventType = eventType;
                 ModId = modId;
@@ -373,6 +375,7 @@ namespace OnRailed.Runtime.Events
                 Sequence = sequence;
                 OriginalDelegate = originalDelegate;
                 Invoker = invoker;
+                CircuitState = circuitState;
             }
 
             public void MarkDisposed()

@@ -12,7 +12,7 @@ namespace OnRailed.SymbolMapper
 
         private static int Main(string[] args)
         {
-            string gameDir = DefaultGameDir;
+            string gameDir = null;
             string exePath = null;
             string outPath = null;
             string buildIdOverride = null;
@@ -45,6 +45,19 @@ namespace OnRailed.SymbolMapper
                 {
                     PrintUsage();
                     return 0;
+                }
+            }
+
+            if (string.IsNullOrEmpty(gameDir))
+            {
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    gameDir = Path.GetDirectoryName(Path.GetFullPath(exePath));
+                }
+
+                if (string.IsNullOrEmpty(gameDir))
+                {
+                    gameDir = DefaultGameDir;
                 }
             }
 
