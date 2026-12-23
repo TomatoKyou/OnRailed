@@ -23,6 +23,9 @@ namespace OnRailed.Bootstrap
         [ThreadStatic]
         private static bool _currentCallIsUnrailedPc;
 
+        [ThreadStatic]
+        private static byte[] _currentUnrailedPcBytes;
+
         private static volatile bool _unrailedCaptured;
         private static volatile Assembly _unrailedPcAssembly;
         private static volatile string[] _modDirectories = new string[0];
@@ -194,6 +197,7 @@ namespace OnRailed.Bootstrap
             }
 
             _currentCallIsUnrailedPc = false;
+            _currentUnrailedPcBytes = null;
             if (__0 == null)
             {
                 return;
@@ -208,6 +212,7 @@ namespace OnRailed.Bootstrap
                     if (string.Equals(asmDef.Name.Name, "UnrailedPC", StringComparison.Ordinal))
                     {
                         _currentCallIsUnrailedPc = true;
+                        _currentUnrailedPcBytes = __0;
                         int totalTypes = CountTypesRecursive(asmDef.MainModule.Types);
                         BootstrapLog.Info(
                             "Bootstrap",
@@ -235,6 +240,8 @@ namespace OnRailed.Bootstrap
             }
 
             _currentCallIsUnrailedPc = false;
+            byte[] rawBytes = _currentUnrailedPcBytes;
+            _currentUnrailedPcBytes = null;
             _unrailedCaptured = true;
 
             // Step A: Pre-register UnrailedPC in Bootstrap AssemblyResolve before booting Runtime/GameBridge
@@ -250,11 +257,11 @@ namespace OnRailed.Bootstrap
                 "Unpatched Assembly.Load(byte[]) one-shot hook (" + BootstrapHarmonyId + ").");
 
             // Step C: Boot OnRailed.Runtime & OnRailed.GameBridge (NoInlining keeps early JIT clean)
-            BootRuntime(_gameRoot, __result);
+            BootRuntime(_gameRoot, __result, rawBytes);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void BootRuntime(string gameRoot, Assembly unrailedPcAssembly)
+        private static void BootRuntime(string gameRoot, Assembly unrailedPcAssembly, byte[] rawUnrailedPcBytes)
         {
             RuntimeSession session = null;
             try
@@ -272,11 +279,12 @@ namespace OnRailed.Bootstrap
 
                 try
                 {
-                    // Defer mod initialization until k.kM::A Prefix (after FNA env vars, SetDllDirectory("windows"),
-                    // Steam/g.gR::a(), and Phase 2 safety isolation hooks are all active).
+                    // Defer mod initialization until GameBoot.Main Prefix (after FNA env vars, SetDllDirectory("windows"),
+                    // Steam/version init, and Phase 2 safety isolation + EventBus hooks are all active).
                     OnRailedGameBridge.Initialize(
                         session,
                         unrailedPcAssembly,
+                        rawUnrailedPcBytes,
                         () => OnRailedRuntimeHost.LoadAndInitializeMods(session));
                 }
                 catch (StrictModLoadException)

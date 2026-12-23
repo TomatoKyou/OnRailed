@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>OnRailed.SymbolMapper</AssemblyName>
+    <RootNamespace>OnRailed.SymbolMapper</RootNamespace>
+    <Version>0.1.0</Version>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OnRailed.Api\OnRailed.Api.csproj" />
+    <ProjectReference Include="..\..\src\OnRailed.Runtime\OnRailed.Runtime.csproj" />
+    <ProjectReference Include="..\..\src\OnRailed.GameBridge\OnRailed.GameBridge.csproj" />
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(UnrailedGameDir)\Newtonsoft.Json.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

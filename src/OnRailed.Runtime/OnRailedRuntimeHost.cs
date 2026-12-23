@@ -4,6 +4,8 @@ using System.IO;
 using System.Reflection;
 using OnRailed.Api;
 using OnRailed.Api.Config;
+using OnRailed.Api.Events;
+using OnRailed.Api.Services;
 using OnRailed.Runtime.Config;
 using OnRailed.Runtime.Loader;
 using OnRailed.Runtime.Logging;
@@ -17,6 +19,7 @@ namespace OnRailed.Runtime
 
         private static readonly List<LoadedModHandle> LoadedMods = new List<LoadedModHandle>();
         private static readonly List<JsonModConfig> LoadedConfigs = new List<JsonModConfig>();
+        private static RuntimeSession _activeSession;
         private static LogManager _activeLogManager;
         private static bool _shutdownRegistered;
         private static IModLogger _runtimeLogger;
@@ -80,6 +83,7 @@ namespace OnRailed.Runtime
                 coreConfig,
                 logManager,
                 resolution);
+            _activeSession = session;
 
             if (coreConfig.StrictModLoading && resolution.RejectedMods.Count > 0)
             {
@@ -136,7 +140,15 @@ namespace OnRailed.Runtime
 
                 IModLogger modLogger = session.CreateLogger("Mod:" + modId);
                 var modConfig = new JsonModConfig(Path.Combine(modConfigDir, modId + ".json"), modLogger);
-                var context = new ModContextImpl(mod.Metadata, mod.DirectoryPath, modLogger, modConfig);
+                IEventBus scopedEvents = session.EventBus.CreateScopedBus(modId);
+                IModServiceRegistry scopedServices = session.ServiceRegistry.CreateScopedRegistry(modId);
+                var context = new ModContextImpl(
+                    mod.Metadata,
+                    mod.DirectoryPath,
+                    modLogger,
+                    modConfig,
+                    scopedEvents,
+                    scopedServices);
 
                 string fullModDir = Path.GetFullPath(mod.DirectoryPath)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -197,7 +209,7 @@ namespace OnRailed.Runtime
 
                 if (modFailed)
                 {
-                    // Roll back earlier entrypoints of this mod to avoid half-initialized state
+                    // Roll back earlier entrypoints, event subscriptions, and published services to avoid half-initialized state
                     for (int k = pendingHandles.Count - 1; k >= 0; k--)
                     {
                         try
@@ -209,6 +221,9 @@ namespace OnRailed.Runtime
                             logger.Warn("Rollback OnShutdown failed for mod '" + modId + "': " + shutdownEx.Message);
                         }
                     }
+
+                    session.EventBus.UnsubscribeAllForMod(modId);
+                    session.ServiceRegistry.UnpublishAllForMod(modId);
 
                     failedModIds.Add(modId);
                     CheckStrictAbort(session, logger, modId);
@@ -236,11 +251,17 @@ namespace OnRailed.Runtime
                 LoadedModHandle handle = LoadedMods[i];
                 try
                 {
-                    handle.Entrypoint.OnPostInitialize(new ModPostContextImpl(handle.Metadata.Id, handle.Logger, loadedList));
+                    handle.Entrypoint.OnPostInitialize(new ModPostContextImpl(
+                        handle.Metadata.Id,
+                        handle.Logger,
+                        loadedList,
+                        session.EventBus.CreateScopedBus(handle.Metadata.Id),
+                        session.ServiceRegistry.CreateScopedRegistry(handle.Metadata.Id)));
                 }
                 catch (Exception ex)
                 {
                     logger.Error("OnPostInitialize failed for mod '" + handle.Metadata.Id + "'.", ex);
+                    CheckStrictAbort(session, logger, handle.Metadata.Id);
                 }
             }
 
@@ -305,6 +326,8 @@ namespace OnRailed.Runtime
                 }
             }
 
+            _activeSession?.EventBus.Clear();
+            _activeSession?.ServiceRegistry.Clear();
             _activeLogManager?.FlushAndClose();
         }
 
@@ -330,13 +353,23 @@ namespace OnRailed.Runtime
             public ModMetadata Metadata { get; }
             public IModLogger Logger { get; }
             public IModConfig Config { get; }
+            public IEventBus Events { get; }
+            public IModServiceRegistry Services { get; }
 
-            public ModContextImpl(ModMetadata metadata, string modDirectory, IModLogger logger, IModConfig config)
+            public ModContextImpl(
+                ModMetadata metadata,
+                string modDirectory,
+                IModLogger logger,
+                IModConfig config,
+                IEventBus events,
+                IModServiceRegistry services)
             {
                 Metadata = metadata;
                 ModDirectory = modDirectory;
                 Logger = logger;
                 Config = config;
+                Events = events;
+                Services = services;
             }
         }
 
@@ -345,12 +378,21 @@ namespace OnRailed.Runtime
             public string ModId { get; }
             public IModLogger Logger { get; }
             public IReadOnlyList<ModMetadata> LoadedMods { get; }
+            public IEventBus Events { get; }
+            public IModServiceRegistry Services { get; }
 
-            public ModPostContextImpl(string modId, IModLogger logger, IReadOnlyList<ModMetadata> loadedMods)
+            public ModPostContextImpl(
+                string modId,
+                IModLogger logger,
+                IReadOnlyList<ModMetadata> loadedMods,
+                IEventBus events,
+                IModServiceRegistry services)
             {
                 ModId = modId;
                 Logger = logger;
                 LoadedMods = loadedMods;
+                Events = events;
+                Services = services;
             }
         }
     }

@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading.Tasks;
 using HarmonyLib;
 using OnRailed.Api;
+using OnRailed.GameBridge.Symbols;
 
 namespace OnRailed.GameBridge.Isolation
 {
@@ -11,199 +12,142 @@ namespace OnRailed.GameBridge.Isolation
     {
         private const string AppVersionSuffix = "_onrailed_modded";
         private const string RoomPrefix = "onrailed_modded_";
-        private const int MaxRoomNameUtf8Bytes = 59; // a.aO::BMX is a 60-byte fixed NUL-terminated buffer
+        private const int MaxRoomNameUtf8Bytes = 59; // Fixed 60-byte NUL-terminated buffer in PhotonRoomInfo
 
         private static IModLogger _logger;
 
-        internal static int Install(Harmony harmony, Assembly unrailedPc, IModLogger logger, out bool essentialOk)
+        internal static int Install(Harmony harmony, SymbolBindingManager symbols, IModLogger logger, out bool essentialOk)
         {
             _logger = logger;
             int patched = 0;
 
-            // 1. Tag Photon appVersion via g.gS::a() Postfix + a.aP::A(appId, appVersion) Prefix (defense in depth)
-            MethodInfo appVersionMethod = MethodLookup.FindMethod(
-                unrailedPc,
-                "g.gS",
-                "a",
-                isStatic: true,
-                returnType: typeof(string));
+            // 1. Tag Photon appVersion (defense in depth: version getter + Photon init)
+            MethodInfo appVersionMethod = symbols.ResolveMethod(SymbolKeys.Methods.VersionGetPhotonApp);
             bool appVerOk = MethodLookup.TryPatch(
                 harmony,
                 appVersionMethod,
                 prefix: null,
                 postfix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(TagAppVersionPostfix)),
                 logger,
-                "LobbyGuard: g.gS::a() [append '" + AppVersionSuffix + "']");
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.VersionGetPhotonApp) + " [append '" + AppVersionSuffix + "']");
             if (appVerOk)
             {
                 patched++;
             }
 
-            MethodInfo photonInit = MethodLookup.FindMethod(
-                unrailedPc,
-                "a.aP",
-                "A",
-                isStatic: false,
-                returnType: typeof(bool),
-                typeof(string), typeof(string));
+            MethodInfo photonInit = symbols.ResolveMethod(SymbolKeys.Methods.PhotonInit);
             bool photonInitOk = MethodLookup.TryPatch(
                 harmony,
                 photonInit,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(TagPhotonInitAppVersionPrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::A(string, string) [enforce appVersion suffix]");
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.PhotonInit) + " [enforce appVersion suffix]");
             if (photonInitOk)
             {
                 patched++;
             }
 
-            // 2. Prefix Photon room names with onrailed_modded_ (bounded to 59 UTF-8 bytes for a.aO::BMX)
-            MethodInfo joinOrCreate = MethodLookup.FindMethod(
-                unrailedPc,
-                "a.aP",
-                "A",
-                isStatic: false,
-                returnType: typeof(bool),
-                typeof(string), typeof(bool), typeof(int), typeof(int), typeof(int), typeof(int));
+            // 2. Prefix Photon room names with onrailed_modded_ (bounded to 59 UTF-8 bytes)
+            MethodInfo joinOrCreate = symbols.ResolveMethod(SymbolKeys.Methods.PhotonJoinOrCreateRoom);
             bool joinCreateOk = MethodLookup.TryPatch(
                 harmony,
                 joinOrCreate,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(PrefixRoomNamePrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::A(opJoinOrCreateRoom)");
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.PhotonJoinOrCreateRoom) + " [opJoinOrCreateRoom]");
             if (joinCreateOk)
             {
                 patched++;
             }
 
-            MethodInfo joinRoom = MethodLookup.FindMethod(
-                unrailedPc,
-                "a.aP",
-                "a",
-                isStatic: false,
-                returnType: typeof(bool),
-                typeof(string));
+            MethodInfo joinRoom = symbols.ResolveMethod(SymbolKeys.Methods.PhotonJoinRoom);
             bool joinOk = MethodLookup.TryPatch(
                 harmony,
                 joinRoom,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(PrefixRoomNamePrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::a(opJoinRoom)");
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.PhotonJoinRoom) + " [opJoinRoom]");
             if (joinOk)
             {
                 patched++;
             }
 
-            MethodInfo setRoomSettings = MethodLookup.FindMethod(
-                unrailedPc,
-                "a.aP",
-                "A",
-                isStatic: false,
-                returnType: typeof(bool),
-                typeof(string), typeof(bool), typeof(bool), typeof(int), typeof(int), typeof(int), typeof(int), typeof(int));
+            MethodInfo setRoomSettings = symbols.ResolveMethod(SymbolKeys.Methods.PhotonSetRoomSettings);
             if (MethodLookup.TryPatch(
                 harmony,
                 setRoomSettings,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(PrefixRoomNamePrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: a.aP::A(setRoomSettings)"))
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.PhotonSetRoomSettings) + " [setRoomSettings]"))
             {
                 patched++;
             }
 
-            // 3. Strip internal prefix when reading current room name for UI display: a.aO::A()
-            MethodInfo getRoomName = MethodLookup.FindMethod(
-                unrailedPc,
-                "a.aO",
-                "A",
-                isStatic: false,
-                returnType: typeof(string));
+            // 3. Strip internal prefix when reading current room name for UI display
+            MethodInfo getRoomName = symbols.ResolveMethod(SymbolKeys.Methods.PhotonGetRoomName);
             if (MethodLookup.TryPatch(
                 harmony,
                 getRoomName,
                 prefix: null,
                 postfix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(StripRoomPrefixPostfix)),
                 logger,
-                "LobbyGuard: a.aO::A() [strip room prefix for UI]"))
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.PhotonGetRoomName) + " [strip room prefix for UI]"))
             {
                 patched++;
             }
 
-            // 4. Force crossplay disabled via both h.hZ::A(string, bool) and h.hZ::A(string, bool, bool)
-            MethodInfo readBool2 = MethodLookup.FindMethod(
-                unrailedPc,
-                "h.hZ",
-                "A",
-                isStatic: false,
-                returnType: typeof(bool),
-                typeof(string), typeof(bool));
+            // 4. Force crossplay disabled via SettingsStore
+            MethodInfo readBool2 = symbols.ResolveMethod(SymbolKeys.Methods.SettingsGetBool2);
             bool crossplay2Ok = MethodLookup.TryPatch(
                 harmony,
                 readBool2,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(DisableCrossplaySettingPrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: h.hZ::A(string, bool) [disable crossplay]");
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.SettingsGetBool2) + " [disable crossplay]");
             if (crossplay2Ok)
             {
                 patched++;
             }
 
-            MethodInfo readBool3 = MethodLookup.FindMethod(
-                unrailedPc,
-                "h.hZ",
-                "A",
-                isStatic: false,
-                returnType: typeof(bool),
-                typeof(string), typeof(bool), typeof(bool));
+            MethodInfo readBool3 = symbols.ResolveMethod(SymbolKeys.Methods.SettingsGetBool3);
             if (MethodLookup.TryPatch(
                 harmony,
                 readBool3,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(DisableCrossplaySettingPrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: h.hZ::A(string, bool, bool) [disable crossplay]"))
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.SettingsGetBool3) + " [disable crossplay]"))
             {
                 patched++;
             }
 
-            // 5. Hide crossplay.enable marker file check: M.Mr::A(string) -> Task<bool>
-            MethodInfo fileExists = MethodLookup.FindMethod(
-                unrailedPc,
-                "M.Mr",
-                "A",
-                isStatic: false,
-                returnType: typeof(Task<bool>),
-                typeof(string));
+            // 5. Hide crossplay.enable marker file check
+            MethodInfo fileExists = symbols.ResolveMethod(SymbolKeys.Methods.StorageFileExists);
             if (MethodLookup.TryPatch(
                 harmony,
                 fileExists,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(DisableCrossplayMarkerPrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: M.Mr::A(string) [hide crossplay.enable]"))
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.StorageFileExists) + " [hide crossplay.enable]"))
             {
                 patched++;
             }
 
-            // 6. Block crossplay toggle/restart handler O.OJ+A::B()
-            MethodInfo toggleCrossplay = MethodLookup.FindMethod(
-                unrailedPc,
-                "O.OJ+A",
-                "B",
-                isStatic: false,
-                returnType: typeof(void));
+            // 6. Block crossplay toggle/restart handler
+            MethodInfo toggleCrossplay = symbols.ResolveMethod(SymbolKeys.Methods.CrossplayToggleExecute);
             if (MethodLookup.TryPatch(
                 harmony,
                 toggleCrossplay,
                 prefix: new HarmonyMethod(typeof(MultiplayerLobbyIsolation), nameof(BlockCrossplayTogglePrefix)),
                 postfix: null,
                 logger,
-                "LobbyGuard: O.OJ+A::B() [block crossplay toggle/restart]"))
+                "LobbyGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.CrossplayToggleExecute) + " [block crossplay toggle/restart]"))
             {
                 patched++;
             }

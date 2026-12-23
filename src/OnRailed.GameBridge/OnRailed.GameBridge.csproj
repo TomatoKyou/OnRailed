@@ -11,6 +11,7 @@
     <ProjectReference Include="..\OnRailed.Api\OnRailed.Api.csproj" />
     <ProjectReference Include="..\OnRailed.Runtime\OnRailed.Runtime.csproj" />
     <PackageReference Include="HarmonyX" Version="2.10.2" />
+    <PackageReference Include="Mono.Cecil" Version="0.11.4" />
     <Reference Include="FNA">
       <HintPath>$(UnrailedGameDir)\FNA.dll</HintPath>
       <Private>false</Private>

@@ -1,20 +1,30 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
-using HarmonyLib;
 using OnRailed.Api;
 using OnRailed.Api.Config;
+using OnRailed.Api.Events;
 
 namespace PocHello
 {
+    public interface IPocGreetingService
+    {
+        string GetGreeting();
+    }
+
+    internal sealed class PocGreetingService : IPocGreetingService
+    {
+        public string GetGreeting() => "Hello from OnRailed M2 EventBus & Services!";
+    }
+
     public sealed class PocHelloMod : IModEntrypoint
     {
-        private const string HarmonyId = "onrailed.poc.hello";
-        private const string DefaultWindowTitle = "Unrailed! [OnRailed PoC Verified]";
+        private const string DefaultWindowTitle = "Unrailed! [OnRailed M2 Verified]";
 
-        private static IModLogger _logger;
-        private static IConfigEntry<string> _windowTitleConfig;
-        private static MethodInfo _versionMethod;
-        private static Harmony _harmony;
+        private readonly List<IDisposable> _subscriptions = new List<IDisposable>();
+        private IModLogger _logger;
+        private IConfigEntry<string> _windowTitleConfig;
+        private int _uiScreensObserved;
 
         public void OnInitialize(IModContext context)
         {
@@ -26,103 +36,56 @@ namespace PocHello
                 "Window title applied when the game loads content.",
                 SyncPolicy.LocalOnly);
 
-            Type gSType = Type.GetType("g.gS, UnrailedPC", throwOnError: true);
-            MethodInfo[] methods = gSType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                if (string.Equals(methods[i].Name, "E", StringComparison.Ordinal) &&
-                    methods[i].GetParameters().Length == 0)
-                {
-                    _versionMethod = methods[i];
-                    break;
-                }
-            }
+            context.Services.Publish<IPocGreetingService>(new PocGreetingService());
 
-            if (_versionMethod == null)
-            {
-                throw new MissingMethodException("g.gS", "E");
-            }
+            _subscriptions.Add(context.Events.Subscribe<GameInitializedEvent>(OnGameInitialized, EventPriority.Normal));
+            _subscriptions.Add(context.Events.Subscribe<GameContentLoadedEvent>(OnGameContentLoaded, EventPriority.Normal));
+            _subscriptions.Add(context.Events.Subscribe<UiBuildingEvent>(OnUiBuilding, EventPriority.Monitor));
 
-            _logger.Info("Resolved g.gS.E() via Bootstrap AssemblyResolve.");
-
-            Type inType = Type.GetType("I.In, UnrailedPC", throwOnError: true);
-            MethodInfo loadContent = AccessTools.Method(inType, "LoadContent", Type.EmptyTypes);
-            if (loadContent == null)
-            {
-                throw new MissingMethodException("I.In", "LoadContent");
-            }
-
-            _harmony = new Harmony(HarmonyId);
-            _harmony.Patch(
-                loadContent,
-                postfix: new HarmonyMethod(typeof(PocHelloMod), nameof(OnLoadContentPostfix)));
-
-            MethodInfo initialize = inType.GetMethod(
-                "Initialize",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly,
-                null,
-                Type.EmptyTypes,
-                null);
-
-            if (initialize != null)
-            {
-                _harmony.Patch(
-                    initialize,
-                    postfix: new HarmonyMethod(typeof(PocHelloMod), nameof(EnsureVerifiedWindowTitle)));
-            }
-
-            _logger.Info(
-                "Patched I.In.LoadContent" +
-                (initialize != null ? " and I.In.Initialize" : string.Empty) +
-                " via HarmonyX.");
+            _logger.Info("Subscribed to GameInitializedEvent, GameContentLoadedEvent, and UiBuildingEvent via OnRailed.Api (zero HarmonyX or obfuscated symbols).");
         }
 
         public void OnPostInitialize(IModPostContext context)
         {
-            context.Logger.Info("OnPostInitialize completed (loadedMods=" + context.LoadedMods.Count + ").");
+            bool resolved = context.Services.TryGet<IPocGreetingService>(out IPocGreetingService svc);
+            context.Logger.Info(
+                "OnPostInitialize completed (loadedMods=" + context.LoadedMods.Count +
+                ", greetingService=" + (resolved ? svc.GetGreeting() : "<missing>") + ").");
         }
 
         public void OnShutdown()
         {
-            if (_harmony != null)
+            for (int i = 0; i < _subscriptions.Count; i++)
             {
-                _harmony.UnpatchSelf();
-                _harmony = null;
+                _subscriptions[i].Dispose();
             }
+            _subscriptions.Clear();
         }
 
-        private static void OnLoadContentPostfix(object __instance)
+        private void OnGameInitialized(GameInitializedEvent evt)
         {
-            try
-            {
-                string versionText = QueryGameVersion();
-                _logger.Info("I.In.LoadContent Postfix fired. Game version via g.gS.E() = \"" + versionText + "\"");
-            }
-            catch (Exception ex)
-            {
-                _logger.Error("Failed querying g.gS.E() in I.In.LoadContent Postfix.", ex);
-            }
-
-            ApplyWindowTitle(__instance, logAlways: true);
+            _logger.Info("GameInitializedEvent received (BuildID=" + evt.GameBuildId + ", Framework=" + evt.FrameworkVersion + ").");
+            ApplyWindowTitle(evt.GameInstance, logAlways: false);
         }
 
-        private static void EnsureVerifiedWindowTitle(object __instance)
+        private void OnGameContentLoaded(GameContentLoadedEvent evt)
         {
-            ApplyWindowTitle(__instance, logAlways: false);
+            _logger.Info("GameContentLoadedEvent received. Game version = \"" + evt.GameVersion + "\" (BuildID=" + evt.GameBuildId + ").");
+            ApplyWindowTitle(evt.GameInstance, logAlways: true);
         }
 
-        private static string QueryGameVersion()
+        private void OnUiBuilding(UiBuildingEvent evt)
         {
-            if (_versionMethod == null)
+            _uiScreensObserved++;
+            if (_uiScreensObserved == 1)
             {
-                return "<missing>";
+                _logger.Info(
+                    "UiBuildingEvent received (first screen='" + evt.ScreenPath +
+                    "', jsonLength=" + (evt.JsonContent != null ? evt.JsonContent.Length : 0) + ").");
             }
-
-            object result = _versionMethod.Invoke(null, null);
-            return result != null ? result.ToString() : "<null>";
         }
 
-        private static void ApplyWindowTitle(object gameInstance, bool logAlways)
+        private void ApplyWindowTitle(object gameInstance, bool logAlways)
         {
             try
             {

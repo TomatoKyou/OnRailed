@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using HarmonyLib;
 using OnRailed.Api;
+using OnRailed.GameBridge.Symbols;
 
 namespace OnRailed.GameBridge.Isolation
 {
@@ -10,93 +11,61 @@ namespace OnRailed.GameBridge.Isolation
     {
         private static IModLogger _logger;
 
-        internal static int Install(Harmony harmony, Assembly unrailedPc, IModLogger logger, out bool essentialOk)
+        internal static int Install(Harmony harmony, SymbolBindingManager symbols, IModLogger logger, out bool essentialOk)
         {
             _logger = logger;
             int patched = 0;
-            bool highOk = false;
-            bool rawOk = false;
 
-            // 1. M.Mr::A(string, L.LO, bool) -> Task<bool> (high-level replay/leaderboard upload)
-            Type loType = unrailedPc.GetType("L.LO", throwOnError: false);
-            if (loType != null)
+            // 1. High-level replay/leaderboard upload
+            MethodInfo uploadReplayHigh = symbols.ResolveMethod(SymbolKeys.Methods.StorageUploadReplayHigh);
+            bool highOk = MethodLookup.TryPatch(
+                harmony,
+                uploadReplayHigh,
+                prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockTaskBoolPrefix)),
+                postfix: null,
+                logger,
+                "LeaderboardGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.StorageUploadReplayHigh) + " [block replay/leaderboard upload]");
+            if (highOk)
             {
-                MethodInfo uploadReplayHigh = MethodLookup.FindMethod(
-                    unrailedPc,
-                    "M.Mr",
-                    "A",
-                    isStatic: false,
-                    returnType: typeof(Task<bool>),
-                    typeof(string), loType, typeof(bool));
-                highOk = MethodLookup.TryPatch(
-                    harmony,
-                    uploadReplayHigh,
-                    prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockTaskBoolPrefix)),
-                    postfix: null,
-                    logger,
-                    "LeaderboardGuard: M.Mr::A(string, L.LO, bool) [block replay/leaderboard upload]");
-                if (highOk)
-                {
-                    patched++;
-                }
-            }
-            else
-            {
-                logger.Warn("LeaderboardGuard: Could not find type L.LO; skipping M.Mr::A(string, L.LO, bool).");
+                patched++;
             }
 
-            // 2. M.Mr::A(string, string, string, byte[]) -> string (HTTP POST /uploadReplay)
-            MethodInfo uploadReplayRaw = MethodLookup.FindMethod(
-                unrailedPc,
-                "M.Mr",
-                "A",
-                isStatic: false,
-                returnType: typeof(string),
-                typeof(string), typeof(string), typeof(string), typeof(byte[]));
-            rawOk = MethodLookup.TryPatch(
+            // 2. Raw HTTP POST /uploadReplay
+            MethodInfo uploadReplayRaw = symbols.ResolveMethod(SymbolKeys.Methods.StorageUploadReplayRaw);
+            bool rawOk = MethodLookup.TryPatch(
                 harmony,
                 uploadReplayRaw,
                 prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockStringReturnPrefix)),
                 postfix: null,
                 logger,
-                "LeaderboardGuard: M.Mr::A(string, string, string, byte[]) [block /uploadReplay POST]");
+                "LeaderboardGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.StorageUploadReplayRaw) + " [block /uploadReplay POST]");
             if (rawOk)
             {
                 patched++;
             }
 
-            // 3. M.Mr::a() -> void (startup .notsubmitted uploader)
-            MethodInfo startupUpload = MethodLookup.FindMethod(
-                unrailedPc,
-                "M.Mr",
-                "a",
-                isStatic: false,
-                returnType: typeof(void));
+            // 3. Startup .notsubmitted background queue uploader
+            MethodInfo startupUpload = symbols.ResolveMethod(SymbolKeys.Methods.StorageUploadPendingQueue);
             if (MethodLookup.TryPatch(
                 harmony,
                 startupUpload,
                 prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockVoidPrefix)),
                 postfix: null,
                 logger,
-                "LeaderboardGuard: M.Mr::a() [block background replay queue upload]"))
+                "LeaderboardGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.StorageUploadPendingQueue) + " [block background replay queue upload]"))
             {
                 patched++;
             }
 
-            // 4. g.gy::C() -> static void (.notsubmitted retry uploader)
-            MethodInfo retryUpload = MethodLookup.FindMethod(
-                unrailedPc,
-                "g.gy",
-                "C",
-                isStatic: true,
-                returnType: typeof(void));
+            // 4. .notsubmitted retry uploader
+            MethodInfo retryUpload = symbols.ResolveMethod(SymbolKeys.Methods.ReplayRetryPending);
             if (MethodLookup.TryPatch(
                 harmony,
                 retryUpload,
                 prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockVoidPrefix)),
                 postfix: null,
                 logger,
-                "LeaderboardGuard: g.gy::C() [block .notsubmitted replay retry upload]"))
+                "LeaderboardGuard: " + symbols.DescribeMethod(SymbolKeys.Methods.ReplayRetryPending) + " [block .notsubmitted replay retry upload]"))
             {
                 patched++;
             }

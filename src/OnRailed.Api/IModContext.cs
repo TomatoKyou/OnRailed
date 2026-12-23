@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using OnRailed.Api.Config;
+using OnRailed.Api.Events;
+using OnRailed.Api.Services;
 
 namespace OnRailed.Api
 {
@@ -11,6 +13,8 @@ namespace OnRailed.Api
         ModMetadata Metadata { get; }
         IModLogger Logger { get; }
         IModConfig Config { get; }
+        IEventBus Events { get; }
+        IModServiceRegistry Services { get; }
     }
 
     public interface IModPostContext
@@ -18,5 +22,7 @@ namespace OnRailed.Api
         string ModId { get; }
         IModLogger Logger { get; }
         IReadOnlyList<ModMetadata> LoadedMods { get; }
+        IEventBus Events { get; }
+        IModServiceRegistry Services { get; }
     }
 }

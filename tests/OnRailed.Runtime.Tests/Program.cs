@@ -6,9 +6,14 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OnRailed.Api;
 using OnRailed.Api.Config;
+using OnRailed.Api.Events;
+using OnRailed.Api.Services;
 using OnRailed.Runtime.Config;
+using OnRailed.Runtime.Events;
 using OnRailed.Runtime.Loader;
 using OnRailed.Runtime.Manifest;
+using OnRailed.Runtime.Services;
+using OnRailed.Runtime.Symbols;
 using OnRailed.Runtime.Versioning;
 
 namespace OnRailed.Runtime.Tests
@@ -33,6 +38,10 @@ namespace OnRailed.Runtime.Tests
             Run("ModDependencyResolver duplicate IDs report paths", TestResolverDuplicateIds);
             Run("JsonModConfig bind/save/reload/syncPolicy", TestJsonModConfig);
             Run("JsonModConfig BoxedValue, clone default, IsDirty, corrupt backup", TestJsonModConfigHardening);
+            Run("ModEventBus priority order, cancellation, monitor guard & reentrant unsubscribe", TestEventBusOrderingAndMonitor);
+            Run("ModEventBus per-mod exception isolation & circuit breaker", TestEventBusCircuitBreaker);
+            Run("ModServiceRegistry publish, lookup, duplicate rejection & rollback", TestServiceRegistry);
+            Run("SymbolMap atomic save & load round-trip", TestSymbolMapRoundTrip);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -404,6 +413,161 @@ namespace OnRailed.Runtime.Tests
                 string[] backups = Directory.GetFiles(tempDir, "harden.json.corrupt-*.bak");
                 Assert(backups.Length == 1, "Corrupt config backup file was not created.");
                 Assert(!corruptCfg.IsDirty, "Corrupt config must not immediately mark dirty to overwrite.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private interface IDummyService
+        {
+            string Name { get; }
+        }
+
+        private sealed class DummyServiceImpl : IDummyService
+        {
+            public string Name { get; }
+            public DummyServiceImpl(string name) { Name = name; }
+        }
+
+        private static void TestEventBusOrderingAndMonitor()
+        {
+            var bus = new ModEventBus(logger: null, maxFaultsPerMod: 3);
+            IEventBus modA = bus.CreateScopedBus("mod_a");
+            IEventBus modB = bus.CreateScopedBus("mod_b");
+
+            var order = new List<string>();
+            IDisposable lowSub = null;
+
+            modA.Subscribe<GameOverCheckingEvent>(e =>
+            {
+                order.Add("monitor:" + e.IsCancelled);
+                // Misbehaving monitor tries to uncancel
+                e.IsCancelled = false;
+            }, EventPriority.Monitor);
+
+            lowSub = modB.Subscribe<GameOverCheckingEvent>(e => order.Add("low"), EventPriority.Low);
+
+            modA.Subscribe<GameOverCheckingEvent>(e =>
+            {
+                order.Add("highest");
+                // Reentrantly dispose lower-priority subscription during dispatch
+                lowSub.Dispose();
+            }, EventPriority.Highest);
+
+            modB.Subscribe<GameOverCheckingEvent>(e =>
+            {
+                order.Add("normal_1");
+                e.IsCancelled = true;
+            }, EventPriority.Normal);
+
+            modA.Subscribe<GameOverCheckingEvent>(e => order.Add("normal_2"), EventPriority.Normal);
+
+            var evt = new GameOverCheckingEvent(new object());
+            bus.Publish(evt);
+
+            Assert(evt.IsCancelled, "Monitor handler must not be able to mutate IsCancelled.");
+            Assert(string.Join(",", order) == "highest,normal_1,normal_2,monitor:True",
+                "Unexpected priority/reentrant order: " + string.Join(",", order));
+        }
+
+        private static void TestEventBusCircuitBreaker()
+        {
+            var bus = new ModEventBus(logger: null, maxFaultsPerMod: 3);
+            IEventBus badMod = bus.CreateScopedBus("broken_mod");
+            IEventBus goodMod = bus.CreateScopedBus("healthy_mod");
+
+            int badCalls = 0;
+            int goodCalls = 0;
+
+            badMod.Subscribe<TrainSpeedCalculatingEvent>(e =>
+            {
+                badCalls++;
+                throw new InvalidOperationException("Boom");
+            }, EventPriority.High);
+
+            goodMod.Subscribe<TrainSpeedCalculatingEvent>(e =>
+            {
+                goodCalls++;
+                e.CalculatedSpeed = e.BaseSpeed * 2f;
+            }, EventPriority.Normal);
+
+            for (int i = 0; i < 6; i++)
+            {
+                var evt = new TrainSpeedCalculatingEvent(1.5f);
+                bus.Publish(evt);
+                Assert(Math.Abs(evt.CalculatedSpeed - 3.0f) < 1e-5f, "Healthy mod must still execute despite broken mod throwing.");
+            }
+
+            Assert(badCalls == 3, "Circuit breaker should trip after exactly 3 faults; saw " + badCalls);
+            Assert(goodCalls == 6, "Healthy mod should run on all 6 events; saw " + goodCalls);
+            Assert(bus.IsCircuitOpen("broken_mod"), "broken_mod circuit should be open.");
+            Assert(!bus.IsCircuitOpen("healthy_mod"), "healthy_mod circuit should remain closed.");
+
+            bus.UnsubscribeAllForMod("healthy_mod");
+            Assert(bus.HasSubscribers<TrainSpeedCalculatingEvent>(), "broken_mod entry remains registered though tripped.");
+            bus.UnsubscribeAllForMod("broken_mod");
+            Assert(!bus.HasSubscribers<TrainSpeedCalculatingEvent>(), "No subscribers should remain after unsubscribing all mods.");
+        }
+
+        private static void TestServiceRegistry()
+        {
+            var registry = new ModServiceRegistry(logger: null);
+            IModServiceRegistry modA = registry.CreateScopedRegistry("mod_a");
+            IModServiceRegistry modB = registry.CreateScopedRegistry("mod_b");
+
+            Assert(!modB.Contains<IDummyService>(), "Service should not exist before publish.");
+            modA.Publish<IDummyService>(new DummyServiceImpl("alpha"));
+            Assert(modB.Contains<IDummyService>(), "Service should exist after publish.");
+            Assert(modB.TryGet<IDummyService>(out IDummyService svc) && svc.Name == "alpha", "TryGet failed.");
+
+            bool duplicateThrew = false;
+            try
+            {
+                modB.Publish<IDummyService>(new DummyServiceImpl("hijack"));
+            }
+            catch (InvalidOperationException)
+            {
+                duplicateThrew = true;
+            }
+            Assert(duplicateThrew, "Duplicate service publication must throw InvalidOperationException.");
+
+            registry.UnpublishAllForMod("mod_a");
+            Assert(!modB.TryGet<IDummyService>(out _), "UnpublishAllForMod must remove services of rolled-back mod.");
+        }
+
+        private static void TestSymbolMapRoundTrip()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_sym_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string mapPath = Path.Combine(tempDir, "13338815.json");
+
+            try
+            {
+                var map = new SymbolMap
+                {
+                    GameBuildId = "13338815",
+                    AssemblySha256 = "abcdef0123456789",
+                    GeneratedAtUtc = "2026-12-24T00:00:00Z"
+                };
+                map.Types["Game"] = "I.In";
+                map.Methods["Game.LoadContent"] = new MethodSymbol
+                {
+                    DeclaringType = "I.In",
+                    Name = "LoadContent",
+                    IsStatic = false,
+                    ReturnType = "System.Void"
+                };
+                map.Wagons["box"] = "p.pQ";
+
+                map.SaveAtomic(mapPath);
+                SymbolMap loaded = SymbolMap.Load(mapPath);
+                Assert(loaded != null, "SymbolMap.Load returned null.");
+                Assert(loaded.GameBuildId == "13338815", "BuildId mismatch.");
+                Assert(loaded.Types["Game"] == "I.In", "Type mapping mismatch.");
+                Assert(loaded.Methods["Game.LoadContent"].Name == "LoadContent", "Method mapping mismatch.");
+                Assert(loaded.Wagons["box"] == "p.pQ", "Wagon mapping mismatch.");
             }
             finally
             {

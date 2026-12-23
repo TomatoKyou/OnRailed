@@ -1,10 +1,10 @@
 using System;
-using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using HarmonyLib;
 using OnRailed.Api;
+using OnRailed.GameBridge.Events;
 using OnRailed.GameBridge.Isolation;
+using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 
 namespace OnRailed.GameBridge
@@ -15,32 +15,34 @@ namespace OnRailed.GameBridge
 
         private static Harmony _harmony;
         private static RuntimeSession _session;
-        private static Assembly _unrailedPc;
+        private static SymbolBindingManager _symbols;
         private static IModLogger _logger;
         private static Action _onDeferredBootReady;
         private static bool _deferredInstalled;
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool SetDllDirectory(string lpPathName);
+        public static SymbolBindingManager Symbols => _symbols;
 
         public static void Initialize(
             RuntimeSession session,
             Assembly unrailedPcAssembly,
+            byte[] rawUnrailedPcBytes = null,
             Action onDeferredBootReady = null)
         {
             if (session == null) throw new ArgumentNullException(nameof(session));
             if (unrailedPcAssembly == null) throw new ArgumentNullException(nameof(unrailedPcAssembly));
 
             _session = session;
-            _unrailedPc = unrailedPcAssembly;
             _onDeferredBootReady = onDeferredBootReady;
             _logger = session.CreateLogger("GameBridge");
             _harmony = new Harmony(GameBridgeHarmonyId);
             _deferredInstalled = false;
 
+            // Resolve or load BuildID-keyed symbol bindings without triggering any UnrailedPC .cctor
+            _symbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPcAssembly, rawUnrailedPcBytes, _logger);
+
             // Phase 1 (immediate): CrashGuard, TelemetryGuard, and SaveIsolation
-            // (none of these trigger M.Mr..cctor() / FNAPlatform..cctor()).
-            int earlyCount = CrashAndTelemetryIsolation.Install(_harmony, session, unrailedPcAssembly, _logger, out bool crashGuardOk);
+            // (none of these trigger StorageService..cctor() / FNAPlatform..cctor()).
+            int earlyCount = CrashAndTelemetryIsolation.Install(_harmony, session, _symbols, _logger, out bool crashGuardOk);
             if (!crashGuardOk)
             {
                 throw new InvalidOperationException("Essential CrashAndTelemetryIsolation (UnrailedCrashDumper block) failed to install.");
@@ -60,44 +62,27 @@ namespace OnRailed.GameBridge
                 _logger.Info("SaveIsolation: Inactive (no active mods and forceSaveIsolation=false).");
             }
 
-            // Phase 2 (deferred): Run at k.kM::A(string[], bool) Prefix, AFTER k.kL::A(string[]) configures
-            // FNA env vars, SetDllDirectory("<GameRoot>\\windows"), Steam, and g.gR::a(),
-            // and BEFORE k.kq (Photon) / new I.In() / Game.Run().
-            MethodInfo gameBootMethod = MethodLookup.FindMethod(
-                unrailedPcAssembly,
-                "k.kM",
-                "A",
-                isStatic: true,
-                returnType: typeof(void),
-                typeof(string[]), typeof(bool));
+            // Phase 2 (deferred): Run at GameBoot.Main Prefix, AFTER EntryPoint configures
+            // FNA env vars, SetDllDirectory("<GameRoot>\\windows"), Steam, and version init,
+            // and BEFORE Photon transport / Game.Run().
+            MethodInfo gameBootMethod = _symbols.ResolveMethod(SymbolKeys.Methods.GameBootMain);
 
-            if (gameBootMethod != null &&
-                MethodLookup.TryPatch(
+            if (gameBootMethod == null ||
+                !MethodLookup.TryPatch(
                     _harmony,
                     gameBootMethod,
                     prefix: new HarmonyMethod(typeof(OnRailedGameBridge), nameof(InstallDeferredIsolationPrefix)),
                     postfix: null,
                     _logger,
-                    "k.kM::A(string[], bool) [Phase 2 deferred trigger]"))
+                    _symbols.DescribeMethod(SymbolKeys.Methods.GameBootMain) + " [Phase 2 deferred trigger]"))
             {
-                _logger.Info(
-                    "OnRailed.GameBridge phase 1 ready (" + earlyCount +
-                    " patch(es)); deferred leaderboard/lobby isolation and mod initialization to k.kM::A Prefix.");
+                throw new InvalidOperationException(
+                    "Essential Phase 2 deferred hook (GameBoot.Main) could not be installed; aborting startup (fail-closed) to avoid Phase 1 .cctor poisoning.");
             }
-            else
-            {
-                _logger.Warn("Could not hook k.kM::A(string[], bool); configuring native DLL path before Phase 2 fallback.");
-                try
-                {
-                    SetDllDirectory(Path.Combine(session.GameRoot, "windows"));
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warn("SetDllDirectory fallback failed: " + ex.Message);
-                }
 
-                InstallDeferredIsolationAndMods();
-            }
+            _logger.Info(
+                "OnRailed.GameBridge phase 1 ready (" + earlyCount +
+                " patch(es)); deferred leaderboard/lobby isolation, EventBus hooks, and mod initialization to GameBoot.Main Prefix.");
         }
 
         private static void InstallDeferredIsolationPrefix()
@@ -119,7 +104,7 @@ namespace OnRailed.GameBridge
             {
                 if (_session.HasAnyActiveMods)
                 {
-                    total += LeaderboardIsolation.Install(_harmony, _unrailedPc, _logger, out bool leaderboardOk);
+                    total += LeaderboardIsolation.Install(_harmony, _symbols, _logger, out bool leaderboardOk);
                     if (!leaderboardOk)
                     {
                         throw new InvalidOperationException("Essential LeaderboardIsolation failed to install.");
@@ -132,7 +117,7 @@ namespace OnRailed.GameBridge
 
                 if (_session.RequiresMultiplayerIsolation)
                 {
-                    total += MultiplayerLobbyIsolation.Install(_harmony, _unrailedPc, _logger, out bool lobbyOk);
+                    total += MultiplayerLobbyIsolation.Install(_harmony, _symbols, _logger, out bool lobbyOk);
                     if (!lobbyOk)
                     {
                         throw new InvalidOperationException("Essential MultiplayerLobbyIsolation failed to install.");
@@ -143,7 +128,10 @@ namespace OnRailed.GameBridge
                     _logger.Info("LobbyGuard: Inactive (all active mods are client-only or none loaded).");
                 }
 
-                _logger.Info("OnRailed.GameBridge phase 2 complete (" + total + " deferred safety isolation patch(es) applied).");
+                int eventHookCount = GameEventHooks.Install(_harmony, _session, _symbols, _logger);
+                _logger.Info(
+                    "OnRailed.GameBridge phase 2 complete (" + total +
+                    " deferred safety isolation patch(es), " + eventHookCount + " EventBus hook(s) applied).");
             }
             catch (Exception ex)
             {

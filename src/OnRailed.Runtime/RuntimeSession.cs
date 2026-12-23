@@ -2,8 +2,10 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using OnRailed.Api;
 using OnRailed.Runtime.Config;
+using OnRailed.Runtime.Events;
 using OnRailed.Runtime.Loader;
 using OnRailed.Runtime.Logging;
+using OnRailed.Runtime.Services;
 using OnRailed.Runtime.Versioning;
 
 namespace OnRailed.Runtime
@@ -17,6 +19,8 @@ namespace OnRailed.Runtime
         public string GameBuildId { get; }
         public CoreConfig CoreConfig { get; }
         public LogManager LogManager { get; }
+        public ModEventBus EventBus { get; }
+        public ModServiceRegistry ServiceRegistry { get; }
         public ModResolutionResult Resolution { get; }
         public IReadOnlyList<ModMetadata> OrderedModMetadata { get; }
         public IReadOnlyList<ModMetadata> InitializedModMetadata { get; private set; }
@@ -38,6 +42,8 @@ namespace OnRailed.Runtime
             GameBuildId = gameBuildId;
             CoreConfig = coreConfig;
             LogManager = logManager;
+            EventBus = new ModEventBus(logManager.CreateLogger("EventBus"));
+            ServiceRegistry = new ModServiceRegistry(logManager.CreateLogger("Services"));
             Resolution = resolution;
 
             var metadata = new List<ModMetadata>(resolution.OrderedMods.Count);
