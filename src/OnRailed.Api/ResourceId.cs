@@ -6,15 +6,41 @@ namespace OnRailed.Api
     public struct ResourceId : IEquatable<ResourceId>, IComparable<ResourceId>
     {
         private static readonly Regex NamespacePattern = new Regex("^[a-z][a-z0-9_]*$", RegexOptions.Compiled);
-        private static readonly Regex PathPattern = new Regex("^[a-z0-9_/]+$", RegexOptions.Compiled);
+        private static readonly Regex PathPattern = new Regex("^[a-z0-9_]+(?:/[a-z0-9_]+)*$", RegexOptions.Compiled);
 
         public string Namespace { get; }
         public string Path { get; }
+        public bool IsValid => !string.IsNullOrEmpty(Namespace) && !string.IsNullOrEmpty(Path);
 
         public ResourceId(string @namespace, string path)
         {
             Namespace = ValidateNamespace(@namespace);
             Path = ValidatePath(path);
+        }
+
+        public static bool TryParse(string fullId, out ResourceId result)
+        {
+            result = default(ResourceId);
+            if (string.IsNullOrEmpty(fullId))
+            {
+                return false;
+            }
+
+            int colonIndex = fullId.IndexOf(':');
+            if (colonIndex <= 0 || colonIndex == fullId.Length - 1 || fullId.IndexOf(':', colonIndex + 1) >= 0)
+            {
+                return false;
+            }
+
+            string ns = fullId.Substring(0, colonIndex);
+            string path = fullId.Substring(colonIndex + 1);
+            if (!NamespacePattern.IsMatch(ns) || !PathPattern.IsMatch(path))
+            {
+                return false;
+            }
+
+            result = new ResourceId(ns, path);
+            return true;
         }
 
         public static ResourceId Parse(string fullId)
@@ -24,13 +50,12 @@ namespace OnRailed.Api
                 throw new ArgumentException("ResourceId string cannot be null or empty.", nameof(fullId));
             }
 
-            int colonIndex = fullId.IndexOf(':');
-            if (colonIndex <= 0 || colonIndex == fullId.Length - 1 || fullId.IndexOf(':', colonIndex + 1) >= 0)
+            if (!TryParse(fullId, out ResourceId parsed))
             {
-                throw new FormatException("Invalid ResourceId format (expected 'namespace:path'): " + fullId);
+                throw new FormatException("Invalid ResourceId format (expected 'namespace:path' with no leading/trailing/empty slashes): " + fullId);
             }
 
-            return new ResourceId(fullId.Substring(0, colonIndex), fullId.Substring(colonIndex + 1));
+            return parsed;
         }
 
         public bool Equals(ResourceId other)
@@ -62,7 +87,7 @@ namespace OnRailed.Api
 
         public override string ToString()
         {
-            return Namespace + ":" + Path;
+            return IsValid ? Namespace + ":" + Path : string.Empty;
         }
 
         public static bool operator ==(ResourceId left, ResourceId right)

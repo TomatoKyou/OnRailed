@@ -24,31 +24,59 @@ namespace OnRailed.GameBridge.Isolation
                 new[] { typeof(string), typeof(AsyncCallback), typeof(object) },
                 null);
 
-            if (beginOpen == null)
-            {
-                logger.Warn("SaveIsolation: Could not find StorageDevice.BeginOpenContainer.");
-                return 0;
-            }
-
-            harmony.Patch(
+            return MethodLookup.TryPatch(
+                harmony,
                 beginOpen,
-                prefix: new HarmonyMethod(typeof(SaveStorageIsolation), nameof(RedirectGameStatePrefix)));
-            logger.Info("SaveIsolation: Patched StorageDevice.BeginOpenContainer ('GameState' -> 'GameState\\Modded').");
-            return 1;
+                prefix: new HarmonyMethod(typeof(SaveStorageIsolation), nameof(RedirectGameStatePrefix)),
+                postfix: null,
+                logger,
+                "SaveIsolation: StorageDevice.BeginOpenContainer ('GameState' -> 'GameState\\Modded')") ? 1 : 0;
         }
 
         private static void RedirectGameStatePrefix(ref string __0)
         {
-            if (string.Equals(__0, "GameState", StringComparison.Ordinal))
+            if (!string.Equals(__0, "GameState", StringComparison.Ordinal))
             {
-                __0 = ModdedContainerName;
-                if (!_loggedOnce)
+                return;
+            }
+
+            // Ensure empty vanilla GameState\AllPlayers exists on fresh installs so k.kL::A's
+            // Directory.GetFiles("...\\GameState\\AllPlayers\\", "*.dmp") never triggers a crash/relaunch loop.
+            EnsureVanillaAllPlayersExists();
+
+            __0 = ModdedContainerName;
+            if (!_loggedOnce)
+            {
+                _loggedOnce = true;
+                _logger?.Info(
+                    "SaveIsolation: Redirected FNA StorageContainer 'GameState' -> " +
+                    "'%LOCALAPPDATA%\\Daedalic Entertainment GmbH\\Unrailed\\GameState\\Modded\\AllPlayers'.");
+            }
+        }
+
+        private static void EnsureVanillaAllPlayersExists()
+        {
+            try
+            {
+                FieldInfo rootField = typeof(StorageDevice).GetField("storageRoot", BindingFlags.Static | BindingFlags.NonPublic);
+                string storageRoot = rootField != null ? rootField.GetValue(null) as string : null;
+                if (string.IsNullOrEmpty(storageRoot))
                 {
-                    _loggedOnce = true;
-                    _logger?.Info(
-                        "SaveIsolation: Redirected FNA StorageContainer 'GameState' -> " +
-                        "'%LOCALAPPDATA%\\Daedalic Entertainment GmbH\\Unrailed\\GameState\\Modded\\AllPlayers'.");
+                    storageRoot = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "Daedalic Entertainment GmbH",
+                        "Unrailed");
                 }
+
+                string vanillaAllPlayers = Path.Combine(storageRoot, "GameState", "AllPlayers");
+                if (!Directory.Exists(vanillaAllPlayers))
+                {
+                    Directory.CreateDirectory(vanillaAllPlayers);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn("SaveIsolation: Could not ensure vanilla GameState\\AllPlayers directory: " + ex.Message);
             }
         }
     }

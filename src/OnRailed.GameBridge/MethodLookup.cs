@@ -1,5 +1,7 @@
 using System;
 using System.Reflection;
+using HarmonyLib;
+using OnRailed.Api;
 
 namespace OnRailed.GameBridge
 {
@@ -61,6 +63,33 @@ namespace OnRailed.GameBridge
             }
 
             return null;
+        }
+
+        internal static bool TryPatch(
+            Harmony harmony,
+            MethodBase target,
+            HarmonyMethod prefix,
+            HarmonyMethod postfix,
+            IModLogger logger,
+            string description)
+        {
+            if (target == null)
+            {
+                logger?.Warn("Patch skipped (target method not found): " + description);
+                return false;
+            }
+
+            try
+            {
+                harmony.Patch(target, prefix: prefix, postfix: postfix);
+                logger?.Info("Patched: " + description);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                logger?.Error("Patch failed: " + description, ex);
+                return false;
+            }
         }
     }
 }

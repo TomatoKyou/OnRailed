@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -24,6 +25,7 @@ namespace OnRailed.Bootstrap
 
         private static volatile bool _unrailedCaptured;
         private static volatile Assembly _unrailedPcAssembly;
+        private static volatile string[] _modDirectories = new string[0];
 
         private static string _gameRoot;
         private static string _coreDir;
@@ -34,6 +36,25 @@ namespace OnRailed.Bootstrap
         {
             _gameRoot = gameRoot;
             _coreDir = Path.Combine(gameRoot, "onrailed", "core");
+        }
+
+        internal static void RegisterModDirectories(IEnumerable<string> modDirectories)
+        {
+            if (modDirectories == null)
+            {
+                _modDirectories = new string[0];
+                return;
+            }
+
+            var list = new List<string>();
+            foreach (string dir in modDirectories)
+            {
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    list.Add(dir);
+                }
+            }
+            _modDirectories = list.ToArray();
         }
 
         internal static Assembly ResolveCoreOrGame(object sender, ResolveEventArgs args)
@@ -76,7 +97,25 @@ namespace OnRailed.Bootstrap
                     string candidate = Path.Combine(_coreDir, simpleName + ".dll");
                     if (File.Exists(candidate))
                     {
-                        return Assembly.LoadFrom(candidate);
+                        try
+                        {
+                            return Assembly.Load(AssemblyName.GetAssemblyName(candidate));
+                        }
+                        catch
+                        {
+                            return Assembly.LoadFrom(candidate);
+                        }
+                    }
+                }
+
+                // 4. Probe resolved active mod directories (supports multi-DLL and library mods)
+                string[] modDirs = _modDirectories;
+                for (int i = 0; i < modDirs.Length; i++)
+                {
+                    string modCandidate = Path.Combine(modDirs[i], simpleName + ".dll");
+                    if (File.Exists(modCandidate))
+                    {
+                        return Assembly.LoadFrom(modCandidate);
                     }
                 }
 
@@ -148,8 +187,14 @@ namespace OnRailed.Bootstrap
 
         private static void OnAssemblyLoadBytesPrefix(byte[] __0)
         {
+            // Guard re-entrancy BEFORE clearing _currentCallIsUnrailedPc so nested loads cannot clobber the outer flag.
+            if (_unrailedCaptured || _inLoadHook)
+            {
+                return;
+            }
+
             _currentCallIsUnrailedPc = false;
-            if (_unrailedCaptured || _inLoadHook || __0 == null)
+            if (__0 == null)
             {
                 return;
             }
@@ -192,7 +237,7 @@ namespace OnRailed.Bootstrap
             _currentCallIsUnrailedPc = false;
             _unrailedCaptured = true;
 
-            // Step A: Pre-register UnrailedPC in Bootstrap AssemblyResolve before booting mods
+            // Step A: Pre-register UnrailedPC in Bootstrap AssemblyResolve before booting Runtime/GameBridge
             _unrailedPcAssembly = __result;
             BootstrapLog.Info(
                 "Bootstrap",
@@ -211,25 +256,44 @@ namespace OnRailed.Bootstrap
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void BootRuntime(string gameRoot, Assembly unrailedPcAssembly)
         {
+            RuntimeSession session = null;
             try
             {
-                RuntimeSession session = OnRailedRuntimeHost.PrepareSession(gameRoot, BootstrapLog.DrainBufferedLines());
+                // Peek (do not clear) so early bootstrap lines remain available if PrepareSession throws.
+                session = OnRailedRuntimeHost.PrepareSession(gameRoot, BootstrapLog.PeekBufferedLines());
+                RegisterModDirectories(session.ActiveModDirectories);
+
                 BootstrapLog.AttachSink((level, source, message, ex) =>
                 {
                     OnRailed.Api.LogLevel parsed = OnRailed.Api.LogLevel.Info;
                     Enum.TryParse(level, ignoreCase: true, out parsed);
                     session.LogManager.Write(parsed, source, message, ex);
                 });
+
                 try
                 {
-                    OnRailedGameBridge.Initialize(session, unrailedPcAssembly);
-                    OnRailedRuntimeHost.LoadAndInitializeMods(session);
+                    // Defer mod initialization until k.kM::A Prefix (after FNA env vars, SetDllDirectory("windows"),
+                    // Steam/g.gR::a(), and Phase 2 safety isolation hooks are all active).
+                    OnRailedGameBridge.Initialize(
+                        session,
+                        unrailedPcAssembly,
+                        () => OnRailedRuntimeHost.LoadAndInitializeMods(session));
+                }
+                catch (StrictModLoadException)
+                {
+                    session.LogManager.FlushAndClose();
+                    Environment.Exit(1);
                 }
                 catch (Exception ex)
                 {
-                    session.CreateLogger("Bootstrap").Fatal("Failed during GameBridge/mod initialization.", ex);
+                    session.CreateLogger("Bootstrap").Fatal("Failed during GameBridge initialization.", ex);
                     session.WriteCrashReport("Bootstrap.BootRuntime", ex);
                 }
+            }
+            catch (StrictModLoadException ex)
+            {
+                BootstrapLog.FlushFallback(ex);
+                Environment.Exit(1);
             }
             catch (Exception ex)
             {

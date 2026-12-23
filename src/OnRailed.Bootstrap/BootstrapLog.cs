@@ -23,6 +23,7 @@ namespace OnRailed.Bootstrap
                 _fallbackPath = Path.Combine(logDir, "bootstrap-fallback.log");
                 Buffer.Clear();
                 _handedOff = false;
+                _sink = null;
 
                 Buffer.Add(FormatLine(
                     "INFO",
@@ -32,14 +33,11 @@ namespace OnRailed.Bootstrap
             }
         }
 
-        internal static string[] DrainBufferedLines()
+        internal static string[] PeekBufferedLines()
         {
             lock (Sync)
             {
-                string[] lines = Buffer.ToArray();
-                Buffer.Clear();
-                _handedOff = true;
-                return lines;
+                return Buffer.ToArray();
             }
         }
 
@@ -48,6 +46,7 @@ namespace OnRailed.Bootstrap
             lock (Sync)
             {
                 _sink = sink;
+                Buffer.Clear();
                 _handedOff = true;
             }
         }

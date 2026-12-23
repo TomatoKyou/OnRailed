@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using HarmonyLib;
 using OnRailed.Api;
 using OnRailed.GameBridge.Isolation;
@@ -10,19 +12,28 @@ namespace OnRailed.GameBridge
     public static class OnRailedGameBridge
     {
         public const string GameBridgeHarmonyId = "onrailed.gamebridge";
+
         private static Harmony _harmony;
         private static RuntimeSession _session;
         private static Assembly _unrailedPc;
         private static IModLogger _logger;
+        private static Action _onDeferredBootReady;
         private static bool _deferredInstalled;
 
-        public static void Initialize(RuntimeSession session, Assembly unrailedPcAssembly)
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetDllDirectory(string lpPathName);
+
+        public static void Initialize(
+            RuntimeSession session,
+            Assembly unrailedPcAssembly,
+            Action onDeferredBootReady = null)
         {
             if (session == null) throw new ArgumentNullException(nameof(session));
             if (unrailedPcAssembly == null) throw new ArgumentNullException(nameof(unrailedPcAssembly));
 
             _session = session;
             _unrailedPc = unrailedPcAssembly;
+            _onDeferredBootReady = onDeferredBootReady;
             _logger = session.CreateLogger("GameBridge");
             _harmony = new Harmony(GameBridgeHarmonyId);
             _deferredInstalled = false;
@@ -40,7 +51,8 @@ namespace OnRailed.GameBridge
             }
 
             // Phase 2 (deferred): Run at k.kM::A(string[], bool) Prefix, AFTER k.kL::A(string[]) configures
-            // FNA env vars and SetDllDirectory("<GameRoot>\\windows"), and BEFORE k.kq / I.In.Run() / uploads.
+            // FNA env vars, SetDllDirectory("<GameRoot>\\windows"), Steam, and g.gR::a(),
+            // and BEFORE k.kq (Photon) / new I.In() / Game.Run().
             MethodInfo gameBootMethod = MethodLookup.FindMethod(
                 unrailedPcAssembly,
                 "k.kM",
@@ -49,19 +61,32 @@ namespace OnRailed.GameBridge
                 returnType: typeof(void),
                 typeof(string[]), typeof(bool));
 
-            if (gameBootMethod != null)
-            {
-                _harmony.Patch(
+            if (gameBootMethod != null &&
+                MethodLookup.TryPatch(
+                    _harmony,
                     gameBootMethod,
-                    prefix: new HarmonyMethod(typeof(OnRailedGameBridge), nameof(InstallDeferredIsolationPrefix)));
+                    prefix: new HarmonyMethod(typeof(OnRailedGameBridge), nameof(InstallDeferredIsolationPrefix)),
+                    postfix: null,
+                    _logger,
+                    "k.kM::A(string[], bool) [Phase 2 deferred trigger]"))
+            {
                 _logger.Info(
                     "OnRailed.GameBridge phase 1 ready (" + earlyCount +
-                    " patch(es)); deferred FNA/storage/leaderboard/lobby isolation to k.kM::A Prefix.");
+                    " patch(es)); deferred leaderboard/lobby isolation and mod initialization to k.kM::A Prefix.");
             }
             else
             {
-                _logger.Warn("Could not find k.kM::A(string[], bool); installing deferred isolation patches immediately.");
-                InstallDeferredIsolation();
+                _logger.Warn("Could not hook k.kM::A(string[], bool); configuring native DLL path before Phase 2 fallback.");
+                try
+                {
+                    SetDllDirectory(Path.Combine(session.GameRoot, "windows"));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn("SetDllDirectory fallback failed: " + ex.Message);
+                }
+
+                InstallDeferredIsolationAndMods();
             }
         }
 
@@ -73,41 +98,58 @@ namespace OnRailed.GameBridge
             }
             _deferredInstalled = true;
 
-            try
-            {
-                InstallDeferredIsolation();
-            }
-            catch (Exception ex)
-            {
-                _logger?.Fatal("Failed installing deferred GameBridge safety isolation hooks.", ex);
-                _session?.WriteCrashReport("GameBridge.InstallDeferredIsolation", ex);
-                throw;
-            }
+            InstallDeferredIsolationAndMods();
         }
 
-        private static void InstallDeferredIsolation()
+        private static void InstallDeferredIsolationAndMods()
         {
             int total = 0;
 
-            if (_session.HasAnyActiveMods)
+            try
             {
-                total += LeaderboardIsolation.Install(_harmony, _unrailedPc, _logger);
+                if (_session.HasAnyActiveMods)
+                {
+                    total += LeaderboardIsolation.Install(_harmony, _unrailedPc, _logger);
+                }
+                else
+                {
+                    _logger.Info("LeaderboardGuard: Inactive (no active mods).");
+                }
+
+                if (_session.RequiresMultiplayerIsolation)
+                {
+                    total += MultiplayerLobbyIsolation.Install(_harmony, _unrailedPc, _logger);
+                }
+                else
+                {
+                    _logger.Info("LobbyGuard: Inactive (all active mods are client-only or none loaded).");
+                }
+
+                _logger.Info("OnRailed.GameBridge phase 2 complete (" + total + " deferred safety isolation patch(es) applied).");
             }
-            else
+            catch (Exception ex)
             {
-                _logger.Info("LeaderboardGuard: Inactive (no active mods).");
+                _logger?.Fatal("Unexpected error during deferred GameBridge safety isolation.", ex);
+                _session?.WriteCrashReport("GameBridge.InstallDeferredIsolation", ex);
             }
 
-            if (_session.RequiresMultiplayerIsolation)
+            if (_onDeferredBootReady != null)
             {
-                total += MultiplayerLobbyIsolation.Install(_harmony, _unrailedPc, _logger);
+                try
+                {
+                    _onDeferredBootReady();
+                }
+                catch (StrictModLoadException)
+                {
+                    _session?.LogManager.FlushAndClose();
+                    Environment.Exit(1);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Fatal("Unexpected error during deferred mod initialization.", ex);
+                    _session?.WriteCrashReport("GameBridge.DeferredModInit", ex);
+                }
             }
-            else
-            {
-                _logger.Info("LobbyGuard: Inactive (all active mods are client-only or none loaded).");
-            }
-
-            _logger.Info("OnRailed.GameBridge phase 2 complete (" + total + " deferred safety isolation patch(es) applied).");
         }
     }
 }

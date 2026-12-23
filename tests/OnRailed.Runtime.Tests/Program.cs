@@ -20,14 +20,18 @@ namespace OnRailed.Runtime.Tests
 
         private static int Main()
         {
+            Run("ResourceId validation & TryParse", TestResourceId);
             Run("SemVersion parsing & precedence", TestSemVersion);
-            Run("SemVersionRange matching", TestSemVersionRange);
+            Run("SemVersionRange matching & prerelease edge cases", TestSemVersionRange);
             Run("ModManifest validation", TestModManifest);
             Run("ModDependencyResolver topological sort & suggests", TestResolverTopoAndSuggests);
+            Run("ModDependencyResolver soft suggests cycle avoidance", TestResolverSoftSuggestsCycle);
             Run("ModDependencyResolver missing depends & cascade", TestResolverMissingCascade);
-            Run("ModDependencyResolver breaks conflict", TestResolverBreaksConflict);
-            Run("ModDependencyResolver cycle detection", TestResolverCycleDetection);
+            Run("ModDependencyResolver breaks conflict & framework breaks", TestResolverBreaksConflict);
+            Run("ModDependencyResolver cycle detection before breaks", TestResolverCycleBeforeBreaks);
+            Run("ModDependencyResolver duplicate IDs report paths", TestResolverDuplicateIds);
             Run("JsonModConfig bind/save/reload/syncPolicy", TestJsonModConfig);
+            Run("JsonModConfig BoxedValue, clone default, IsDirty, corrupt backup", TestJsonModConfigHardening);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -57,6 +61,21 @@ namespace OnRailed.Runtime.Tests
             }
         }
 
+        private static void TestResourceId()
+        {
+            Assert(ResourceId.TryParse("mymod:items/iron_ore", out ResourceId id) && id.IsValid, "Valid ResourceId rejected.");
+            Assert(id.ToString() == "mymod:items/iron_ore", "Unexpected ResourceId.ToString().");
+
+            Assert(!ResourceId.TryParse("mymod:/foo", out _), "Leading slash must be rejected.");
+            Assert(!ResourceId.TryParse("mymod:foo/", out _), "Trailing slash must be rejected.");
+            Assert(!ResourceId.TryParse("mymod:a//b", out _), "Empty path segment must be rejected.");
+            Assert(!ResourceId.TryParse("mymod:/", out _), "Slash-only path must be rejected.");
+
+            ResourceId empty = default(ResourceId);
+            Assert(!empty.IsValid, "default(ResourceId).IsValid must be false.");
+            Assert(empty.ToString() == string.Empty, "default(ResourceId).ToString() must be empty.");
+        }
+
         private static void TestSemVersion()
         {
             SemVersion v1 = SemVersion.Parse("1.2.3");
@@ -69,6 +88,8 @@ namespace OnRailed.Runtime.Tests
             Assert(v2 < v3 && v3 < v4 && v4 < v1, "Prerelease precedence failed.");
             Assert(v1 == v5, "Build metadata must be ignored for equality.");
             Assert(buildId.Major == 13338815 && buildId.Minor == 0 && buildId.Patch == 0, "BuildID parse failed.");
+            Assert(!SemVersion.TryParse("1.2", out _, allowPartial: false), "Strict SemVer should reject partial 1.2.");
+            Assert(SemVersion.TryParse("1.2.0", out _, allowPartial: false), "Strict SemVer should accept 1.2.0.");
             Assert(!SemVersion.TryParse("01.2.3", out _), "Leading zero in major should fail.");
             Assert(!SemVersion.TryParse("1.2.3-01", out _), "Leading zero in numeric prerelease should fail.");
         }
@@ -78,16 +99,31 @@ namespace OnRailed.Runtime.Tests
             Assert(SemVersionRange.Parse(">=0.1.0 <1.0.0").IsSatisfiedBy(SemVersion.Parse("0.1.0")), ">=0.1.0 <1.0.0 should match 0.1.0");
             Assert(!SemVersionRange.Parse(">=0.1.0 <1.0.0").IsSatisfiedBy(SemVersion.Parse("1.0.0")), ">=0.1.0 <1.0.0 should reject 1.0.0");
 
+            // Prerelease upper-bound & gating rules
+            Assert(!SemVersionRange.Parse("^1.0.0").IsSatisfiedBy(SemVersion.Parse("2.0.0-alpha.1")), "^1.0.0 must reject 2.0.0-alpha.1");
+            Assert(!SemVersionRange.Parse("1.x").IsSatisfiedBy(SemVersion.Parse("2.0.0-alpha.1")), "1.x must reject 2.0.0-alpha.1");
+            Assert(!SemVersionRange.Parse(">=0.1.0 <1.0.0").IsSatisfiedBy(SemVersion.Parse("1.0.0-alpha.1")), ">=0.1.0 <1.0.0 must reject 1.0.0-alpha.1");
+            Assert(!SemVersionRange.Parse(">=0.1.0 <1.0.0").IsSatisfiedBy(SemVersion.Parse("0.1.0-alpha.1")), ">=0.1.0 <1.0.0 must reject 0.1.0-alpha.1");
+            Assert(SemVersionRange.Parse(">=0.1.0-alpha.1 <1.0.0").IsSatisfiedBy(SemVersion.Parse("0.1.0-alpha.2")), "Explicit prerelease lower bound should match 0.1.0-alpha.2");
+
+            // Operator spacing & hyphen ranges
+            Assert(SemVersionRange.Parse(">= 1.0.0 < 2.0.0").IsSatisfiedBy(SemVersion.Parse("1.5.0")), "Space after operator should work.");
+            Assert(SemVersionRange.Parse("1.0.0 - 2.0.0").IsSatisfiedBy(SemVersion.Parse("2.0.0")), "Hyphen range should include upper bound.");
+            Assert(!SemVersionRange.Parse("1.0.0 - 2.0.0").IsSatisfiedBy(SemVersion.Parse("2.0.1")), "Hyphen range should reject 2.0.1.");
+
+            // Caret / tilde / wildcards / overflow safety
             Assert(SemVersionRange.Parse("^1.2.0").IsSatisfiedBy(SemVersion.Parse("1.9.9")), "^1.2.0 should match 1.9.9");
             Assert(!SemVersionRange.Parse("^1.2.0").IsSatisfiedBy(SemVersion.Parse("2.0.0")), "^1.2.0 should reject 2.0.0");
             Assert(SemVersionRange.Parse("^0.1.2").IsSatisfiedBy(SemVersion.Parse("0.1.9")), "^0.1.2 should match 0.1.9");
             Assert(!SemVersionRange.Parse("^0.1.2").IsSatisfiedBy(SemVersion.Parse("0.2.0")), "^0.1.2 should reject 0.2.0");
-
             Assert(SemVersionRange.Parse("~1.2.3").IsSatisfiedBy(SemVersion.Parse("1.2.9")), "~1.2.3 should match 1.2.9");
             Assert(!SemVersionRange.Parse("~1.2.3").IsSatisfiedBy(SemVersion.Parse("1.3.0")), "~1.2.3 should reject 1.3.0");
-
-            Assert(SemVersionRange.Parse("1.x").IsSatisfiedBy(SemVersion.Parse("1.5.2")), "1.x should match 1.5.2");
-            Assert(SemVersionRange.Parse("*").IsSatisfiedBy(SemVersion.Parse("9.9.9")), "* should match anything");
+            Assert(SemVersionRange.Parse("~1+build.1").IsSatisfiedBy(SemVersion.Parse("1.9.0")), "~1+build.1 should allow 1.9.0");
+            Assert(SemVersionRange.Parse("*.*").IsSatisfiedBy(SemVersion.Parse("1.2.3")), "*.* should match 1.2.3");
+            Assert(!SemVersionRange.TryParse("1.*.3", out _), "Malformed 1.*.3 must fail.");
+            Assert(!SemVersionRange.TryParse("01.x", out _), "Leading zero 01.x must fail.");
+            Assert(!SemVersionRange.TryParse("^2147483647.0.0", out _), "Overflow caret must return false without throwing.");
+            Assert(!SemVersionRange.TryParse("", out _, allowEmptyAsAny: false), "Empty range should fail when allowEmptyAsAny=false.");
             Assert(SemVersionRange.Parse(">=13338815").IsSatisfiedBy(SemVersion.Parse("13338815")), ">=13338815 should match 13338815");
             Assert(SemVersionRange.Parse("<1.0.0 || >=2.0.0").IsSatisfiedBy(SemVersion.Parse("2.1.0")), "OR range should match 2.1.0");
             Assert(!SemVersionRange.Parse("<1.0.0 || >=2.0.0").IsSatisfiedBy(SemVersion.Parse("1.5.0")), "OR range should reject 1.5.0");
@@ -107,6 +143,21 @@ namespace OnRailed.Runtime.Tests
             Assert(ver.ToString() == "1.2.0", "Unexpected version.");
             Assert(env == ModEnvironment.Both, "Unexpected environment.");
 
+            ModManifest emptyBreaks = JsonConvert.DeserializeObject<ModManifest>(@"{
+              ""schemaVersion"": 1,
+              ""id"": ""bad_breaks"",
+              ""version"": ""1.0.0"",
+              ""breaks"": { ""other_mod"": """" }
+            }");
+            Assert(!emptyBreaks.TryValidate(out _, out _, out _), "Empty breaks range must fail validation.");
+
+            ModManifest partialVer = JsonConvert.DeserializeObject<ModManifest>(@"{
+              ""schemaVersion"": 1,
+              ""id"": ""partial_ver"",
+              ""version"": ""1.2""
+            }");
+            Assert(!partialVer.TryValidate(out _, out _, out _), "Partial mod version 1.2 must fail strict validation.");
+
             Assert(!ModManifest.IsValidModId("onrailed"), "Reserved id 'onrailed' must fail.");
             Assert(!ModManifest.IsValidModId("unrailed"), "Reserved id 'unrailed' must fail.");
             Assert(!ModManifest.IsValidModId("InvalidCaps"), "Uppercase id must fail.");
@@ -119,7 +170,8 @@ namespace OnRailed.Runtime.Tests
             string env = "both",
             Dictionary<string, string> depends = null,
             Dictionary<string, string> suggests = null,
-            Dictionary<string, string> breaks = null)
+            Dictionary<string, string> breaks = null,
+            string dirOverride = null)
         {
             var m = new ModManifest
             {
@@ -133,7 +185,8 @@ namespace OnRailed.Runtime.Tests
                 Breaks = breaks
             };
             Assert(m.TryValidate(out SemVersion v, out ModEnvironment e, out string err), "MakeMod invalid: " + err);
-            return new DiscoveredMod("C:\\mods\\" + id, "C:\\mods\\" + id + "\\onrailed.mod.json", m, v, e);
+            string dir = dirOverride ?? ("C:\\mods\\" + id);
+            return new DiscoveredMod(dir, dir + "\\onrailed.mod.json", m, v, e);
         }
 
         private static void TestResolverTopoAndSuggests()
@@ -149,6 +202,21 @@ namespace OnRailed.Runtime.Tests
             string[] order = res.OrderedMods.Select(x => x.Metadata.Id).ToArray();
             Assert(res.RejectedMods.Count == 0, "Expected 0 rejected mods.");
             Assert(string.Join(",", order) == "mod_a,mod_b,mod_c", "Expected order mod_a,mod_b,mod_c got " + string.Join(",", order));
+        }
+
+        private static void TestResolverSoftSuggestsCycle()
+        {
+            var mods = new List<DiscoveredMod>
+            {
+                MakeMod("mod_a", "1.0.0", depends: new Dictionary<string, string> { { "mod_b", "*" } }),
+                MakeMod("mod_b", "1.0.0", suggests: new Dictionary<string, string> { { "mod_a", "*" } })
+            };
+
+            ModResolutionResult res = ModDependencyResolver.Resolve(mods, SemVersion.Parse("0.1.0"), SemVersion.Parse("13338815"));
+            string[] order = res.OrderedMods.Select(x => x.Metadata.Id).ToArray();
+            Assert(res.RejectedMods.Count == 0, "Soft suggests cycle must NOT reject mods.");
+            Assert(string.Join(",", order) == "mod_b,mod_a", "Expected mod_b,mod_a got " + string.Join(",", order));
+            Assert(res.Warnings.Any(w => w.Contains("would create a dependency cycle")), "Expected cycle-ignored warning.");
         }
 
         private static void TestResolverMissingCascade()
@@ -171,27 +239,47 @@ namespace OnRailed.Runtime.Tests
             {
                 MakeMod("mod_new", "1.0.0", breaks: new Dictionary<string, string> { { "legacy_mod", "*" } }),
                 MakeMod("legacy_mod", "0.9.0"),
+                MakeMod("mod_bad_fw", "1.0.0", breaks: new Dictionary<string, string> { { "onrailed", "0.1.0" } }),
+                MakeMod("mod_bad_build", "1.0.0", breaks: new Dictionary<string, string> { { "unrailed", "<14000000" } }),
                 MakeMod("mod_good", "1.0.0")
             };
 
             ModResolutionResult res = ModDependencyResolver.Resolve(mods, SemVersion.Parse("0.1.0"), SemVersion.Parse("13338815"));
-            Assert(res.OrderedMods.Count == 1 && res.OrderedMods[0].Metadata.Id == "mod_good", "Conflicting mods must be rejected.");
-            Assert(res.RejectedMods.Count == 2, "Expected 2 rejected mods for breaks conflict.");
+            Assert(res.OrderedMods.Count == 1 && res.OrderedMods[0].Metadata.Id == "mod_good", "Only mod_good should survive.");
+            Assert(res.RejectedMods.Count == 4, "Expected 4 rejected mods for breaks conflicts.");
         }
 
-        private static void TestResolverCycleDetection()
+        private static void TestResolverCycleBeforeBreaks()
         {
             var mods = new List<DiscoveredMod>
             {
-                MakeMod("cycle_a", "1.0.0", depends: new Dictionary<string, string> { { "cycle_b", "*" } }),
+                MakeMod("cycle_a", "1.0.0",
+                    depends: new Dictionary<string, string> { { "cycle_b", "*" } },
+                    breaks: new Dictionary<string, string> { { "innocent_mod", "*" } }),
                 MakeMod("cycle_b", "1.0.0", depends: new Dictionary<string, string> { { "cycle_a", "*" } }),
-                MakeMod("solo_mod", "1.0.0")
+                MakeMod("innocent_mod", "1.0.0")
             };
 
             ModResolutionResult res = ModDependencyResolver.Resolve(mods, SemVersion.Parse("0.1.0"), SemVersion.Parse("13338815"));
-            Assert(res.OrderedMods.Count == 1 && res.OrderedMods[0].Metadata.Id == "solo_mod", "Solo mod should still load.");
+            Assert(res.OrderedMods.Count == 1 && res.OrderedMods[0].Metadata.Id == "innocent_mod", "Cyclic mod must not break innocent_mod.");
             Assert(res.RejectedMods.Count == 2, "Expected 2 cyclic mods rejected.");
             Assert(res.RejectedMods.All(r => r.Reason.Contains("Circular")), "Cycle rejection reason missing.");
+        }
+
+        private static void TestResolverDuplicateIds()
+        {
+            var mods = new List<DiscoveredMod>
+            {
+                MakeMod("dup_mod", "1.0.0", dirOverride: "C:\\mods\\folder_one"),
+                MakeMod("dup_mod", "2.0.0", dirOverride: "C:\\mods\\folder_two")
+            };
+
+            ModResolutionResult res = ModDependencyResolver.Resolve(mods, SemVersion.Parse("0.1.0"), SemVersion.Parse("13338815"));
+            Assert(res.OrderedMods.Count == 0, "Duplicate IDs must both be rejected.");
+            Assert(res.RejectedMods.Count == 2, "Expected 2 rejection records for duplicate IDs.");
+            Assert(res.RejectedMods.Any(r => r.Reason.Contains("folder_one")) &&
+                   res.RejectedMods.Any(r => r.Reason.Contains("folder_two")),
+                "Both conflicting folder paths must be reported.");
         }
 
         private static void TestJsonModConfig()
@@ -206,9 +294,11 @@ namespace OnRailed.Runtime.Tests
                 IConfigEntry<string> title = cfg1.Bind("General", "Title", "Hello", "Window title", SyncPolicy.LocalOnly);
                 IConfigEntry<double> mult = cfg1.Bind("Balance", "SpeedMultiplier", 1.5, "Train speed", SyncPolicy.HostEnforced);
 
+                Assert(cfg1.IsDirty, "Config should be dirty when binding new entries.");
                 title.Value = "Custom Title";
                 mult.Value = 2.25;
                 cfg1.Save();
+                Assert(!cfg1.IsDirty, "Config should not be dirty after Save().");
 
                 Assert(File.Exists(cfgPath), "Config file was not written.");
                 JObject json = JObject.Parse(File.ReadAllText(cfgPath));
@@ -218,8 +308,52 @@ namespace OnRailed.Runtime.Tests
                 IConfigEntry<string> title2 = cfg2.Bind("General", "Title", "Hello", "Window title", SyncPolicy.LocalOnly);
                 IConfigEntry<double> mult2 = cfg2.Bind("Balance", "SpeedMultiplier", 1.5, "Train speed", SyncPolicy.HostEnforced);
 
+                Assert(!cfg2.IsDirty, "Config loaded cleanly from disk should not be dirty.");
                 Assert(title2.Value == "Custom Title", "Reloaded Title mismatch: " + title2.Value);
                 Assert(Math.Abs(mult2.Value - 2.25) < 1e-9, "Reloaded SpeedMultiplier mismatch: " + mult2.Value);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestJsonModConfigHardening()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_cfg_harden_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string cfgPath = Path.Combine(tempDir, "harden.json");
+
+            try
+            {
+                var cfg = new JsonModConfig(cfgPath);
+                IConfigEntry<int?> optInt = cfg.Bind<int?>("Types", "OptionalInt", 10, "Nullable int");
+                IConfigEntry<SyncPolicy> policy = cfg.Bind("Types", "Policy", SyncPolicy.LocalOnly, "Enum value");
+                IConfigEntry<List<string>> tags = cfg.Bind("Types", "Tags", new List<string> { "alpha" }, "List cloning");
+
+                // BoxedValue conversions for Nullable<T> and enum
+                optInt.BoxedValue = null;
+                Assert(optInt.Value == null, "Nullable<int> BoxedValue null assignment failed.");
+                optInt.BoxedValue = 42L;
+                Assert(optInt.Value == 42, "Nullable<int> BoxedValue long->int? failed.");
+
+                policy.BoxedValue = "HostEnforced";
+                Assert(policy.Value == SyncPolicy.HostEnforced, "Enum BoxedValue string parse failed.");
+                policy.BoxedValue = 0;
+                Assert(policy.Value == SyncPolicy.LocalOnly, "Enum BoxedValue int parse failed.");
+
+                // Mutable DefaultValue must not alias Value
+                tags.Value.Add("beta");
+                Assert(tags.DefaultValue.Count == 1 && tags.DefaultValue[0] == "alpha", "DefaultValue list was mutated through Value!");
+                tags.ResetToDefault();
+                Assert(tags.Value.Count == 1 && tags.Value[0] == "alpha", "ResetToDefault did not restore original list.");
+
+                // Corrupt JSON backup preservation
+                File.WriteAllText(cfgPath, "{ invalid json !!!");
+                var corruptCfg = new JsonModConfig(cfgPath);
+                string[] backups = Directory.GetFiles(tempDir, "harden.json.corrupt-*.bak");
+                Assert(backups.Length == 1, "Corrupt config backup file was not created.");
+                Assert(!corruptCfg.IsDirty, "Corrupt config must not immediately mark dirty to overwrite.");
             }
             finally
             {

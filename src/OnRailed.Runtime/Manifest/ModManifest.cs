@@ -68,9 +68,9 @@ namespace OnRailed.Runtime.Manifest
                 return false;
             }
 
-            if (!SemVersion.TryParse(Version, out parsedVersion))
+            if (!SemVersion.TryParse(Version, out parsedVersion, allowPartial: false))
             {
-                error = "Invalid SemVer version '" + Version + "' for mod '" + Id + "'.";
+                error = "Invalid SemVer version '" + Version + "' for mod '" + Id + "' (expected MAJOR.MINOR.PATCH).";
                 return false;
             }
 
@@ -80,39 +80,30 @@ namespace OnRailed.Runtime.Manifest
                 return false;
             }
 
-            if (Depends != null)
-            {
-                foreach (KeyValuePair<string, string> kv in Depends)
-                {
-                    if (!SemVersionRange.TryParse(kv.Value, out _))
-                    {
-                        error = "Invalid depends range '" + kv.Value + "' for dependency '" + kv.Key + "' in mod '" + Id + "'.";
-                        return false;
-                    }
-                }
-            }
+            if (!ValidateRangeDictionary("depends", Depends, out error)) return false;
+            if (!ValidateRangeDictionary("suggests", Suggests, out error)) return false;
+            if (!ValidateRangeDictionary("breaks", Breaks, out error)) return false;
 
-            if (Suggests != null)
-            {
-                foreach (KeyValuePair<string, string> kv in Suggests)
-                {
-                    if (!SemVersionRange.TryParse(kv.Value, out _))
-                    {
-                        error = "Invalid suggests range '" + kv.Value + "' for '" + kv.Key + "' in mod '" + Id + "'.";
-                        return false;
-                    }
-                }
-            }
+            return true;
+        }
 
-            if (Breaks != null)
+        private bool ValidateRangeDictionary(string section, Dictionary<string, string> map, out string error)
+        {
+            error = null;
+            if (map == null) return true;
+
+            foreach (KeyValuePair<string, string> kv in map)
             {
-                foreach (KeyValuePair<string, string> kv in Breaks)
+                if (string.IsNullOrWhiteSpace(kv.Key))
                 {
-                    if (!SemVersionRange.TryParse(kv.Value, out _))
-                    {
-                        error = "Invalid breaks range '" + kv.Value + "' for '" + kv.Key + "' in mod '" + Id + "'.";
-                        return false;
-                    }
+                    error = "Empty key in '" + section + "' for mod '" + Id + "'.";
+                    return false;
+                }
+
+                if (!SemVersionRange.TryParse(kv.Value, out _, allowEmptyAsAny: false))
+                {
+                    error = "Invalid " + section + " range '" + kv.Value + "' for '" + kv.Key + "' in mod '" + Id + "'.";
+                    return false;
                 }
             }
 
@@ -155,11 +146,11 @@ namespace OnRailed.Runtime.Manifest
             }
         }
 
-        public ModMetadata ToMetadata(ModEnvironment parsedEnvironment)
+        public ModMetadata ToMetadata(SemVersion parsedVersion, ModEnvironment parsedEnvironment)
         {
             return new ModMetadata(
                 Id,
-                Version,
+                parsedVersion != null ? parsedVersion.ToString() : Version,
                 Name,
                 Description,
                 Authors,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -7,13 +8,14 @@ using OnRailed.Api;
 
 namespace OnRailed.Runtime.Logging
 {
-    public sealed class LogManager
+    public sealed class LogManager : IDisposable
     {
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         private readonly object _sync = new object();
         private readonly string _logsDir;
         private readonly string _latestLogPath;
         private readonly LogLevel _minLevel;
+        private StreamWriter _writer;
 
         public string LogsDirectory => _logsDir;
         public string LatestLogPath => _latestLogPath;
@@ -24,6 +26,7 @@ namespace OnRailed.Runtime.Logging
             _logsDir = logsDir;
             _latestLogPath = latestLogPath;
             _minLevel = minLevel;
+            OpenWriterLocked();
         }
 
         public static LogManager Initialize(
@@ -68,40 +71,54 @@ namespace OnRailed.Runtime.Logging
             string frameworkVersion,
             IReadOnlyList<ModMetadata> activeMods)
         {
-            string fileName = "crash-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log";
-            string crashPath = Path.Combine(_logsDir, fileName);
-
-            var sb = new StringBuilder();
-            sb.AppendLine("=== OnRailed Local Crash Report ===");
-            sb.AppendLine("Timestamp: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"));
-            sb.AppendLine("Context: " + (context ?? "<unknown>"));
-            sb.AppendLine("OnRailed Version: " + (frameworkVersion ?? "<unknown>"));
-            sb.AppendLine("Game BuildID: " + (gameBuildId ?? "<unknown>"));
-            sb.AppendLine("CLR Version: " + Environment.Version + " (x64=" + Environment.Is64BitProcess + ")");
-            sb.AppendLine("PID: " + System.Diagnostics.Process.GetCurrentProcess().Id);
-            sb.AppendLine();
-            sb.AppendLine("Active Mods (" + (activeMods != null ? activeMods.Count : 0) + "):");
-            if (activeMods != null && activeMods.Count > 0)
-            {
-                for (int i = 0; i < activeMods.Count; i++)
-                {
-                    ModMetadata mod = activeMods[i];
-                    sb.AppendLine("  - " + mod.Id + " v" + mod.Version + " (" + mod.Environment + ")");
-                }
-            }
-            else
-            {
-                sb.AppendLine("  (none)");
-            }
-
-            sb.AppendLine();
-            sb.AppendLine("Exception:");
-            sb.AppendLine(exceptionObject != null ? exceptionObject.ToString() : "<null>");
-
+            string crashPath = null;
             lock (_sync)
             {
                 try
                 {
+                    Directory.CreateDirectory(_logsDir);
+                    string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+                    crashPath = Path.Combine(_logsDir, "crash-" + stamp + ".log");
+                    int suffix = 1;
+                    while (File.Exists(crashPath))
+                    {
+                        crashPath = Path.Combine(_logsDir, "crash-" + stamp + "-" + suffix + ".log");
+                        suffix++;
+                    }
+
+                    int pid;
+                    using (Process proc = Process.GetCurrentProcess())
+                    {
+                        pid = proc.Id;
+                    }
+
+                    var sb = new StringBuilder();
+                    sb.AppendLine("=== OnRailed Local Crash Report ===");
+                    sb.AppendLine("Timestamp: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"));
+                    sb.AppendLine("Context: " + (context ?? "<unknown>"));
+                    sb.AppendLine("OnRailed Version: " + (frameworkVersion ?? "<unknown>"));
+                    sb.AppendLine("Game BuildID: " + (gameBuildId ?? "<unknown>"));
+                    sb.AppendLine("CLR Version: " + Environment.Version + " (x64=" + Environment.Is64BitProcess + ")");
+                    sb.AppendLine("PID: " + pid);
+                    sb.AppendLine();
+                    sb.AppendLine("Active Mods (" + (activeMods != null ? activeMods.Count : 0) + "):");
+                    if (activeMods != null && activeMods.Count > 0)
+                    {
+                        for (int i = 0; i < activeMods.Count; i++)
+                        {
+                            ModMetadata mod = activeMods[i];
+                            sb.AppendLine("  - " + mod.Id + " v" + mod.Version + " (" + mod.Environment + ")");
+                        }
+                    }
+                    else
+                    {
+                        sb.AppendLine("  (none)");
+                    }
+
+                    sb.AppendLine();
+                    sb.AppendLine("Exception:");
+                    sb.AppendLine(exceptionObject != null ? exceptionObject.ToString() : "<null>");
+
                     File.WriteAllText(crashPath, sb.ToString(), Utf8NoBom);
                 }
                 catch
@@ -110,7 +127,11 @@ namespace OnRailed.Runtime.Logging
                 }
             }
 
-            Write(LogLevel.Fatal, "CrashGuard", "Crash report saved locally: " + crashPath + " (" + context + ")", exceptionObject as Exception);
+            Write(
+                LogLevel.Fatal,
+                "CrashGuard",
+                "Crash report saved locally: " + (crashPath ?? "<failed>") + " (" + context + ")",
+                exceptionObject as Exception);
             return crashPath;
         }
 
@@ -141,6 +162,43 @@ namespace OnRailed.Runtime.Logging
             AppendRaw(sb.ToString());
         }
 
+        public void FlushAndClose()
+        {
+            lock (_sync)
+            {
+                if (_writer != null)
+                {
+                    try
+                    {
+                        _writer.Flush();
+                        _writer.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                    _writer = null;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            FlushAndClose();
+        }
+
+        private void OpenWriterLocked()
+        {
+            try
+            {
+                var fs = new FileStream(_latestLogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                _writer = new StreamWriter(fs, Utf8NoBom) { AutoFlush = true };
+            }
+            catch
+            {
+                _writer = null;
+            }
+        }
+
         private void AppendRaw(string text)
         {
             if (string.IsNullOrEmpty(text))
@@ -152,16 +210,26 @@ namespace OnRailed.Runtime.Logging
             {
                 try
                 {
-                    using (var fs = new FileStream(_latestLogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-                    using (var writer = new StreamWriter(fs, Utf8NoBom))
+                    if (_writer == null)
                     {
-                        writer.Write(text);
-                        writer.Flush();
+                        OpenWriterLocked();
+                    }
+
+                    if (_writer != null)
+                    {
+                        _writer.Write(text);
                     }
                 }
                 catch
                 {
-                    // Avoid recursive errors inside logger.
+                    try
+                    {
+                        _writer?.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                    _writer = null;
                 }
             }
         }
@@ -191,33 +259,40 @@ namespace OnRailed.Runtime.Logging
                     }
                 }
 
-                // Create fresh empty latest.log
                 using (var fs = new FileStream(latestPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
                 {
                 }
 
                 if (maxArchivedLogs >= 0)
                 {
-                    string[] archives = Directory.GetFiles(logsDir, "session-*.log");
-                    if (archives.Length > maxArchivedLogs)
-                    {
-                        Array.Sort(archives, (a, b) => File.GetLastWriteTimeUtc(a).CompareTo(File.GetLastWriteTimeUtc(b)));
-                        int toDelete = archives.Length - maxArchivedLogs;
-                        for (int i = 0; i < toDelete; i++)
-                        {
-                            try
-                            {
-                                File.Delete(archives[i]);
-                            }
-                            catch
-                            {
-                            }
-                        }
-                    }
+                    PruneOldFiles(logsDir, "session-*.log", maxArchivedLogs);
+                    PruneOldFiles(logsDir, "*.dmp", maxArchivedLogs);
                 }
             }
             catch
             {
+            }
+        }
+
+        private static void PruneOldFiles(string dir, string pattern, int keepCount)
+        {
+            string[] files = Directory.GetFiles(dir, pattern);
+            if (files.Length <= keepCount)
+            {
+                return;
+            }
+
+            Array.Sort(files, (a, b) => File.GetLastWriteTimeUtc(a).CompareTo(File.GetLastWriteTimeUtc(b)));
+            int toDelete = files.Length - keepCount;
+            for (int i = 0; i < toDelete; i++)
+            {
+                try
+                {
+                    File.Delete(files[i]);
+                }
+                catch
+                {
+                }
             }
         }
 

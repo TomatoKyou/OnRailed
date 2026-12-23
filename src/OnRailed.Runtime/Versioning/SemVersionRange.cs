@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace OnRailed.Runtime.Versioning
 {
     public sealed class SemVersionRange
     {
+        private static readonly Regex OperatorSpacePattern = new Regex(@"(>=|<=|>|<|=|\^|~)\s+", RegexOptions.Compiled);
+        private static readonly Regex HyphenRangePattern = new Regex(@"^(\S+)\s+-\s+(\S+)$", RegexOptions.Compiled);
+
         private readonly List<List<Comparator>> _orClauses;
         public string Raw { get; }
 
@@ -28,14 +32,29 @@ namespace OnRailed.Runtime.Versioning
 
         public static bool TryParse(string rangeText, out SemVersionRange range)
         {
+            return TryParse(rangeText, out range, allowEmptyAsAny: true);
+        }
+
+        public static bool TryParse(string rangeText, out SemVersionRange range, bool allowEmptyAsAny)
+        {
             range = null;
-            if (string.IsNullOrWhiteSpace(rangeText) || rangeText.Trim() == "*")
+            if (string.IsNullOrWhiteSpace(rangeText))
             {
+                if (!allowEmptyAsAny)
+                {
+                    return false;
+                }
                 range = Any;
                 return true;
             }
 
             string trimmed = rangeText.Trim();
+            if (trimmed == "*")
+            {
+                range = Any;
+                return true;
+            }
+
             string[] orParts = trimmed.Split(new[] { "||" }, StringSplitOptions.None);
             var orClauses = new List<List<Comparator>>(orParts.Length);
 
@@ -45,6 +64,22 @@ namespace OnRailed.Runtime.Versioning
                 if (part.Length == 0)
                 {
                     return false;
+                }
+
+                // Normalize spaces after operators (e.g. ">= 1.0.0" -> ">=1.0.0")
+                part = OperatorSpacePattern.Replace(part, "$1");
+
+                // Support simple hyphen ranges ("1.0.0 - 2.0.0" -> ">=1.0.0 <=2.0.0")
+                Match hyphenMatch = HyphenRangePattern.Match(part);
+                if (hyphenMatch.Success)
+                {
+                    string low = hyphenMatch.Groups[1].Value;
+                    string high = hyphenMatch.Groups[2].Value;
+                    if (!SemVersion.TryParse(low, out _) || !SemVersion.TryParse(high, out _))
+                    {
+                        return false;
+                    }
+                    part = ">=" + low + " <=" + high;
                 }
 
                 string[] tokens = part.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
@@ -80,6 +115,28 @@ namespace OnRailed.Runtime.Versioning
             for (int i = 0; i < _orClauses.Count; i++)
             {
                 List<Comparator> andSet = _orClauses[i];
+                if (version.IsPrerelease && andSet.Count > 0)
+                {
+                    bool allowsPrereleaseForTuple = false;
+                    for (int j = 0; j < andSet.Count; j++)
+                    {
+                        SemVersion v = andSet[j].Version;
+                        if (v.IsPrerelease &&
+                            v.Major == version.Major &&
+                            v.Minor == version.Minor &&
+                            v.Patch == version.Patch)
+                        {
+                            allowsPrereleaseForTuple = true;
+                            break;
+                        }
+                    }
+
+                    if (!allowsPrereleaseForTuple)
+                    {
+                        continue;
+                    }
+                }
+
                 bool allMatch = true;
                 for (int j = 0; j < andSet.Count; j++)
                 {
@@ -106,7 +163,7 @@ namespace OnRailed.Runtime.Versioning
 
         private static bool ParseTokenInto(string token, List<Comparator> target)
         {
-            if (token == "*" || token.Equals("x", StringComparison.OrdinalIgnoreCase) || token.Equals("X", StringComparison.OrdinalIgnoreCase))
+            if (IsWildcardPart(token))
             {
                 return true;
             }
@@ -165,22 +222,24 @@ namespace OnRailed.Runtime.Versioning
                 return false;
             }
 
-            target.Add(new Comparator(CompareOp.GreaterOrEqual, ver));
-
             SemVersion upper;
             if (ver.Major > 0)
             {
+                if (ver.Major == int.MaxValue) return false;
                 upper = new SemVersion(ver.Major + 1, 0, 0);
             }
             else if (ver.Minor > 0)
             {
+                if (ver.Minor == int.MaxValue) return false;
                 upper = new SemVersion(0, ver.Minor + 1, 0);
             }
             else
             {
+                if (ver.Patch == int.MaxValue) return false;
                 upper = new SemVersion(0, 0, ver.Patch + 1);
             }
 
+            target.Add(new Comparator(CompareOp.GreaterOrEqual, ver));
             target.Add(new Comparator(CompareOp.Less, upper));
             return true;
         }
@@ -192,15 +251,28 @@ namespace OnRailed.Runtime.Versioning
                 return false;
             }
 
+            string core = versionText.Split(new[] { '-', '+' })[0];
+            string[] dotParts = core.Split('.');
+            SemVersion upper;
+            if (dotParts.Length == 1)
+            {
+                if (ver.Major == int.MaxValue) return false;
+                upper = new SemVersion(ver.Major + 1, 0, 0);
+            }
+            else
+            {
+                if (ver.Minor == int.MaxValue) return false;
+                upper = new SemVersion(ver.Major, ver.Minor + 1, 0);
+            }
+
             target.Add(new Comparator(CompareOp.GreaterOrEqual, ver));
-
-            string[] dotParts = versionText.Split('-')[0].Split('.');
-            SemVersion upper = dotParts.Length == 1
-                ? new SemVersion(ver.Major + 1, 0, 0)
-                : new SemVersion(ver.Major, ver.Minor + 1, 0);
-
             target.Add(new Comparator(CompareOp.Less, upper));
             return true;
+        }
+
+        private static bool IsWildcardPart(string part)
+        {
+            return part == "*" || part.Equals("x", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsWildcardToken(string token)
@@ -208,12 +280,26 @@ namespace OnRailed.Runtime.Versioning
             string[] parts = token.Split('.');
             for (int i = 0; i < parts.Length; i++)
             {
-                if (parts[i] == "*" || parts[i].Equals("x", StringComparison.OrdinalIgnoreCase))
+                if (IsWildcardPart(parts[i]))
                 {
                     return true;
                 }
             }
             return false;
+        }
+
+        private static bool TryParseStrictNonNegativeInt(string part, out int value)
+        {
+            value = 0;
+            if (string.IsNullOrEmpty(part))
+            {
+                return false;
+            }
+            if (part.Length > 1 && part[0] == '0')
+            {
+                return false;
+            }
+            return int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out value);
         }
 
         private static bool AddWildcard(string token, List<Comparator> target)
@@ -224,25 +310,38 @@ namespace OnRailed.Runtime.Versioning
                 return false;
             }
 
-            if (!int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out int major))
+            if (IsWildcardPart(parts[0]))
+            {
+                if (!IsWildcardPart(parts[1])) return false;
+                if (parts.Length == 3 && !IsWildcardPart(parts[2])) return false;
+                return true;
+            }
+
+            if (!TryParseStrictNonNegativeInt(parts[0], out int major))
             {
                 return false;
             }
 
-            if (parts[1] == "*" || parts[1].Equals("x", StringComparison.OrdinalIgnoreCase))
+            if (IsWildcardPart(parts[1]))
             {
+                if (parts.Length == 3 && !IsWildcardPart(parts[2]))
+                {
+                    return false;
+                }
+                if (major == int.MaxValue) return false;
                 target.Add(new Comparator(CompareOp.GreaterOrEqual, new SemVersion(major, 0, 0)));
                 target.Add(new Comparator(CompareOp.Less, new SemVersion(major + 1, 0, 0)));
                 return true;
             }
 
-            if (!int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out int minor))
+            if (!TryParseStrictNonNegativeInt(parts[1], out int minor))
             {
                 return false;
             }
 
-            if (parts.Length == 3 && (parts[2] == "*" || parts[2].Equals("x", StringComparison.OrdinalIgnoreCase)))
+            if (parts.Length == 3 && IsWildcardPart(parts[2]))
             {
+                if (minor == int.MaxValue) return false;
                 target.Add(new Comparator(CompareOp.GreaterOrEqual, new SemVersion(major, minor, 0)));
                 target.Add(new Comparator(CompareOp.Less, new SemVersion(major, minor + 1, 0)));
                 return true;
@@ -273,6 +372,16 @@ namespace OnRailed.Runtime.Versioning
 
             public bool Matches(SemVersion candidate)
             {
+                if (Op == CompareOp.Less &&
+                    !Version.IsPrerelease &&
+                    candidate.IsPrerelease &&
+                    candidate.Major == Version.Major &&
+                    candidate.Minor == Version.Minor &&
+                    candidate.Patch == Version.Patch)
+                {
+                    return false;
+                }
+
                 int cmp = candidate.CompareTo(Version);
                 switch (Op)
                 {

@@ -16,6 +16,8 @@ namespace OnRailed.Runtime
         public static readonly SemVersion CurrentFrameworkVersion = new SemVersion(0, 1, 0);
 
         private static readonly List<LoadedModHandle> LoadedMods = new List<LoadedModHandle>();
+        private static readonly List<JsonModConfig> LoadedConfigs = new List<JsonModConfig>();
+        private static LogManager _activeLogManager;
         private static bool _shutdownRegistered;
         private static IModLogger _runtimeLogger;
 
@@ -28,19 +30,25 @@ namespace OnRailed.Runtime
                 coreConfig.MaxArchivedLogs,
                 earlyBootstrapLines);
 
+            _activeLogManager = logManager;
             _runtimeLogger = logManager.CreateLogger("Runtime");
-            string buildId = GameBuildDetector.DetectBuildId(gameRoot);
+
+            string buildId = GameBuildDetector.DetectBuildId(gameRoot, out bool fromSteamManifest);
             SemVersion buildVersion = GameBuildDetector.BuildIdToSemVersion(buildId);
 
             _runtimeLogger.Info(
                 "OnRailed.Runtime v" + CurrentFrameworkVersion +
-                " started (BuildID=" + buildId +
+                " started (BuildID=" + buildId + " [" + (fromSteamManifest ? "SteamACF" : "Fallback") + "]" +
                 ", MinLogLevel=" + coreConfig.GetParsedLogLevel() +
                 ", LatestLog=" + logManager.LatestLogPath + ").");
 
             string modsDir = Path.Combine(gameRoot, "mods");
-            List<DiscoveredMod> discovered = ModDiscovery.Discover(modsDir, _runtimeLogger);
-            ModResolutionResult resolution = ModDependencyResolver.Resolve(discovered, CurrentFrameworkVersion, buildVersion);
+            ModDiscoveryResult discovery = ModDiscovery.DiscoverWithRejections(modsDir, _runtimeLogger);
+            ModResolutionResult resolution = ModDependencyResolver.Resolve(
+                discovery.DiscoveredMods,
+                CurrentFrameworkVersion,
+                buildVersion,
+                discovery.RejectedMods);
 
             for (int i = 0; i < resolution.Warnings.Count; i++)
             {
@@ -76,7 +84,7 @@ namespace OnRailed.Runtime
             if (coreConfig.StrictModLoading && resolution.RejectedMods.Count > 0)
             {
                 _runtimeLogger.Fatal("strictModLoading is enabled and " + resolution.RejectedMods.Count + " mod(s) failed validation.");
-                throw new InvalidOperationException("Strict mod loading aborted startup due to rejected mods.");
+                throw new StrictModLoadException("Strict mod loading aborted startup due to rejected mods.");
             }
 
             return session;
@@ -90,20 +98,44 @@ namespace OnRailed.Runtime
             string modConfigDir = Path.Combine(session.GameRoot, "mods", "config");
             Directory.CreateDirectory(modConfigDir);
 
+            var failedModIds = new HashSet<string>(StringComparer.Ordinal);
+            var initializedMetadata = new List<ModMetadata>();
+
             IReadOnlyList<DiscoveredMod> ordered = session.Resolution.OrderedMods;
             for (int i = 0; i < ordered.Count; i++)
             {
                 DiscoveredMod mod = ordered[i];
-                List<string> mainEntries = mod.Manifest.Entrypoints != null ? mod.Manifest.Entrypoints.Main : null;
-                if (mainEntries == null || mainEntries.Count == 0)
+                string modId = mod.Metadata.Id;
+
+                // Cascade skip if a hard dependency failed to initialize earlier in this phase
+                string failedDep = FindFailedHardDependency(mod, failedModIds);
+                if (failedDep != null)
                 {
-                    logger.Warn("Mod '" + mod.Metadata.Id + "' declares no entrypoints.main.");
+                    failedModIds.Add(modId);
+                    logger.Error("Skipping mod '" + modId + "' because required dependency '" + failedDep + "' failed to initialize.");
+                    CheckStrictAbort(session, logger, modId);
                     continue;
                 }
 
-                IModLogger modLogger = session.CreateLogger("Mod:" + mod.Metadata.Id);
-                var modConfig = new JsonModConfig(Path.Combine(modConfigDir, mod.Metadata.Id + ".json"), modLogger);
+                List<string> mainEntries = mod.Manifest.Entrypoints != null ? mod.Manifest.Entrypoints.Main : null;
+                if (mainEntries == null || mainEntries.Count == 0)
+                {
+                    logger.Warn("Mod '" + modId + "' declares no entrypoints.main (treated as library/asset-only mod).");
+                    initializedMetadata.Add(mod.Metadata);
+                    session.SetInitializedMods(initializedMetadata);
+                    continue;
+                }
+
+                IModLogger modLogger = session.CreateLogger("Mod:" + modId);
+                var modConfig = new JsonModConfig(Path.Combine(modConfigDir, modId + ".json"), modLogger);
                 var context = new ModContextImpl(mod.Metadata, mod.DirectoryPath, modLogger, modConfig);
+
+                string fullModDir = Path.GetFullPath(mod.DirectoryPath)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string modDirPrefix = fullModDir + Path.DirectorySeparatorChar;
+
+                var pendingHandles = new List<LoadedModHandle>(mainEntries.Count);
+                bool modFailed = false;
 
                 for (int j = 0; j < mainEntries.Count; j++)
                 {
@@ -121,36 +153,82 @@ namespace OnRailed.Runtime
                         string typeName = spec.Substring(0, comma).Trim();
                         string asmName = spec.Substring(comma + 1).Trim();
                         string dllFile = asmName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? asmName : asmName + ".dll";
-                        string dllPath = Path.Combine(mod.DirectoryPath, dllFile);
+                        string fullDllPath = Path.GetFullPath(Path.Combine(fullModDir, dllFile));
 
-                        if (!File.Exists(dllPath))
+                        if (!fullDllPath.StartsWith(modDirPrefix, StringComparison.OrdinalIgnoreCase))
                         {
-                            throw new FileNotFoundException("Mod assembly not found.", dllPath);
+                            throw new UnauthorizedAccessException("Mod entrypoint assembly path escapes mod directory: " + dllFile);
                         }
 
-                        Assembly modAsm = Assembly.LoadFrom(dllPath);
+                        if (!File.Exists(fullDllPath))
+                        {
+                            throw new FileNotFoundException("Mod assembly not found.", fullDllPath);
+                        }
+
+                        Assembly modAsm = Assembly.LoadFrom(fullDllPath);
                         Type entryType = modAsm.GetType(typeName, throwOnError: true);
+                        if (entryType.IsAbstract || entryType.IsInterface || !typeof(IModEntrypoint).IsAssignableFrom(entryType))
+                        {
+                            throw new InvalidOperationException(
+                                "Entrypoint type '" + entryType.FullName + "' must be a concrete class implementing IModEntrypoint.");
+                        }
+
                         var entrypoint = (IModEntrypoint)Activator.CreateInstance(entryType);
-
-                        logger.Info("Initializing mod '" + mod.Metadata.Id + "' v" + mod.Version + " -> " + typeName);
+                        logger.Info("Initializing mod '" + modId + "' v" + mod.Version + " -> " + typeName);
                         entrypoint.OnInitialize(context);
-                        modConfig.Save();
 
-                        LoadedMods.Add(new LoadedModHandle(mod.Metadata, modLogger, modConfig, entrypoint));
+                        pendingHandles.Add(new LoadedModHandle(mod.Metadata, modLogger, entrypoint));
                     }
                     catch (Exception ex)
                     {
-                        logger.Error("Failed to initialize entrypoint '" + spec + "' for mod '" + mod.Metadata.Id + "'.", ex);
+                        modFailed = true;
+                        logger.Error("Failed to initialize entrypoint '" + spec + "' for mod '" + modId + "'.", ex);
+                        break;
                     }
+                }
+
+                if (modFailed)
+                {
+                    // Roll back earlier entrypoints of this mod to avoid half-initialized state
+                    for (int k = pendingHandles.Count - 1; k >= 0; k--)
+                    {
+                        try
+                        {
+                            pendingHandles[k].Entrypoint.OnShutdown();
+                        }
+                        catch (Exception shutdownEx)
+                        {
+                            logger.Warn("Rollback OnShutdown failed for mod '" + modId + "': " + shutdownEx.Message);
+                        }
+                    }
+
+                    failedModIds.Add(modId);
+                    CheckStrictAbort(session, logger, modId);
+                    continue;
+                }
+
+                LoadedMods.AddRange(pendingHandles);
+                LoadedConfigs.Add(modConfig);
+                initializedMetadata.Add(mod.Metadata);
+                session.SetInitializedMods(initializedMetadata);
+
+                try
+                {
+                    modConfig.SaveIfDirty();
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn("Could not persist initial config for mod '" + modId + "': " + ex.Message);
                 }
             }
 
+            IReadOnlyList<ModMetadata> loadedList = session.InitializedModMetadata;
             for (int i = 0; i < LoadedMods.Count; i++)
             {
                 LoadedModHandle handle = LoadedMods[i];
                 try
                 {
-                    handle.Entrypoint.OnPostInitialize(new ModPostContextImpl(handle.Metadata.Id, handle.Logger, session.OrderedModMetadata));
+                    handle.Entrypoint.OnPostInitialize(new ModPostContextImpl(handle.Metadata.Id, handle.Logger, loadedList));
                 }
                 catch (Exception ex)
                 {
@@ -162,6 +240,33 @@ namespace OnRailed.Runtime
             {
                 _shutdownRegistered = true;
                 AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            }
+        }
+
+        private static string FindFailedHardDependency(DiscoveredMod mod, HashSet<string> failedModIds)
+        {
+            if (failedModIds.Count == 0 || mod.Manifest.Depends == null)
+            {
+                return null;
+            }
+
+            foreach (string depId in mod.Manifest.Depends.Keys)
+            {
+                if (failedModIds.Contains(depId))
+                {
+                    return depId;
+                }
+            }
+
+            return null;
+        }
+
+        private static void CheckStrictAbort(RuntimeSession session, IModLogger logger, string modId)
+        {
+            if (session.CoreConfig.StrictModLoading)
+            {
+                logger.Fatal("strictModLoading is enabled and mod '" + modId + "' failed to initialize.");
+                throw new StrictModLoadException("Strict mod loading aborted startup due to initialization failure in '" + modId + "'.");
             }
         }
 
@@ -178,30 +283,33 @@ namespace OnRailed.Runtime
                 {
                     _runtimeLogger?.Error("OnShutdown failed for mod '" + handle.Metadata.Id + "'.", ex);
                 }
+            }
 
+            for (int i = 0; i < LoadedConfigs.Count; i++)
+            {
                 try
                 {
-                    handle.Config.Save();
+                    LoadedConfigs[i].SaveIfDirty();
                 }
                 catch (Exception ex)
                 {
-                    _runtimeLogger?.Error("Config flush failed for mod '" + handle.Metadata.Id + "'.", ex);
+                    _runtimeLogger?.Error("Config flush failed during shutdown.", ex);
                 }
             }
+
+            _activeLogManager?.FlushAndClose();
         }
 
         private sealed class LoadedModHandle
         {
             public ModMetadata Metadata { get; }
             public IModLogger Logger { get; }
-            public JsonModConfig Config { get; }
             public IModEntrypoint Entrypoint { get; }
 
-            public LoadedModHandle(ModMetadata metadata, IModLogger logger, JsonModConfig config, IModEntrypoint entrypoint)
+            public LoadedModHandle(ModMetadata metadata, IModLogger logger, IModEntrypoint entrypoint)
             {
                 Metadata = metadata;
                 Logger = logger;
-                Config = config;
                 Entrypoint = entrypoint;
             }
         }

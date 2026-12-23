@@ -12,19 +12,35 @@ namespace OnRailed.Runtime.Loader
 
         public static string DetectBuildId(string gameRoot)
         {
+            return DetectBuildId(gameRoot, out _);
+        }
+
+        public static string DetectBuildId(string gameRoot, out bool fromSteamManifest)
+        {
+            fromSteamManifest = false;
             try
             {
                 if (!string.IsNullOrEmpty(gameRoot))
                 {
-                    string trimmed = gameRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    string acfPath = Path.GetFullPath(Path.Combine(trimmed, "..", "..", "appmanifest_1016920.acf"));
-                    if (File.Exists(acfPath))
+                    string fullRoot = Path.GetFullPath(gameRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (fullRoot.Length == 2 && fullRoot[1] == ':')
                     {
-                        string text = File.ReadAllText(acfPath);
-                        Match match = BuildIdPattern.Match(text);
-                        if (match.Success)
+                        fullRoot += Path.DirectorySeparatorChar;
+                    }
+
+                    DirectoryInfo steamappsDir = Directory.GetParent(fullRoot)?.Parent;
+                    if (steamappsDir != null)
+                    {
+                        string acfPath = Path.Combine(steamappsDir.FullName, "appmanifest_1016920.acf");
+                        if (File.Exists(acfPath))
                         {
-                            return match.Groups[1].Value;
+                            string text = File.ReadAllText(acfPath);
+                            Match match = BuildIdPattern.Match(text);
+                            if (match.Success)
+                            {
+                                fromSteamManifest = true;
+                                return match.Groups[1].Value;
+                            }
                         }
                     }
                 }

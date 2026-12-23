@@ -44,6 +44,11 @@ namespace OnRailed.Runtime.Versioning
 
         public static bool TryParse(string text, out SemVersion version)
         {
+            return TryParse(text, out version, allowPartial: true);
+        }
+
+        public static bool TryParse(string text, out SemVersion version, bool allowPartial)
+        {
             version = null;
             if (string.IsNullOrWhiteSpace(text))
             {
@@ -53,6 +58,11 @@ namespace OnRailed.Runtime.Versioning
             string trimmed = text.Trim();
             Match match = SemVerPattern.Match(trimmed);
             if (!match.Success)
+            {
+                return false;
+            }
+
+            if (!allowPartial && (!match.Groups["minor"].Success || !match.Groups["patch"].Success))
             {
                 return false;
             }

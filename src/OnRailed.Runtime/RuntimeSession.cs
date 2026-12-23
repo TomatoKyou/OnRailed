@@ -10,6 +10,8 @@ namespace OnRailed.Runtime
 {
     public sealed class RuntimeSession
     {
+        private static readonly IReadOnlyList<ModMetadata> EmptyMods = new ReadOnlyCollection<ModMetadata>(new ModMetadata[0]);
+
         public string GameRoot { get; }
         public SemVersion FrameworkVersion { get; }
         public string GameBuildId { get; }
@@ -17,6 +19,8 @@ namespace OnRailed.Runtime
         public LogManager LogManager { get; }
         public ModResolutionResult Resolution { get; }
         public IReadOnlyList<ModMetadata> OrderedModMetadata { get; }
+        public IReadOnlyList<ModMetadata> InitializedModMetadata { get; private set; }
+        public IReadOnlyList<string> ActiveModDirectories { get; }
         public bool HasAnyActiveMods { get; }
         public bool ShouldIsolateSaves { get; }
         public bool RequiresMultiplayerIsolation { get; }
@@ -37,21 +41,30 @@ namespace OnRailed.Runtime
             Resolution = resolution;
 
             var metadata = new List<ModMetadata>(resolution.OrderedMods.Count);
+            var directories = new List<string>(resolution.OrderedMods.Count);
             bool mpIsolation = false;
             for (int i = 0; i < resolution.OrderedMods.Count; i++)
             {
-                ModMetadata meta = resolution.OrderedMods[i].Metadata;
-                metadata.Add(meta);
-                if (meta.Environment == ModEnvironment.Both || meta.Environment == ModEnvironment.Host)
+                DiscoveredMod mod = resolution.OrderedMods[i];
+                metadata.Add(mod.Metadata);
+                directories.Add(mod.DirectoryPath);
+                if (mod.Metadata.Environment == ModEnvironment.Both || mod.Metadata.Environment == ModEnvironment.Host)
                 {
                     mpIsolation = true;
                 }
             }
 
             OrderedModMetadata = new ReadOnlyCollection<ModMetadata>(metadata);
+            InitializedModMetadata = EmptyMods;
+            ActiveModDirectories = new ReadOnlyCollection<string>(directories);
             HasAnyActiveMods = metadata.Count > 0;
             ShouldIsolateSaves = HasAnyActiveMods || coreConfig.ForceSaveIsolation;
             RequiresMultiplayerIsolation = mpIsolation;
+        }
+
+        internal void SetInitializedMods(List<ModMetadata> initializedMods)
+        {
+            InitializedModMetadata = new ReadOnlyCollection<ModMetadata>(new List<ModMetadata>(initializedMods));
         }
 
         public IModLogger CreateLogger(string source)
@@ -61,12 +74,16 @@ namespace OnRailed.Runtime
 
         public string WriteCrashReport(string context, object exceptionObject)
         {
+            IReadOnlyList<ModMetadata> mods = InitializedModMetadata.Count > 0
+                ? InitializedModMetadata
+                : OrderedModMetadata;
+
             return LogManager.WriteCrashReport(
                 context,
                 exceptionObject,
                 GameBuildId,
                 FrameworkVersion.ToString(),
-                OrderedModMetadata);
+                mods);
         }
     }
 }

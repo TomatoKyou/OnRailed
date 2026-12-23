@@ -18,7 +18,8 @@ namespace OnRailed.GameBridge.Isolation
         {
             _session = session;
             _logger = logger;
-            _localLogsDir = Path.Combine(session.GameRoot, "onrailed", "logs");
+            _localLogsDir = Path.Combine(session.GameRoot, "onrailed", "logs")
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             Directory.CreateDirectory(_localLogsDir);
 
             int patched = 0;
@@ -31,17 +32,15 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: true,
                 returnType: typeof(void),
                 typeof(string), typeof(bool), typeof(List<string>));
-            if (launchDumper != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                launchDumper,
+                prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(BlockCrashDumperPrefix)),
+                postfix: null,
+                logger,
+                "CrashGuard: K.KI::A(string, bool, List<string>) [block UnrailedCrashDumper upload]"))
             {
-                harmony.Patch(
-                    launchDumper,
-                    prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(BlockCrashDumperPrefix)));
-                logger.Info("CrashGuard: Patched K.KI::A(string, bool, List<string>) to block UnrailedCrashDumper upload.");
                 patched++;
-            }
-            else
-            {
-                logger.Warn("CrashGuard: Could not find K.KI::A(string, bool, List<string>).");
             }
 
             // 2. Capture unhandled exceptions locally: K.KI::A(object, UnhandledExceptionEventArgs)
@@ -52,17 +51,15 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: true,
                 returnType: typeof(void),
                 typeof(object), typeof(UnhandledExceptionEventArgs));
-            if (unhandled != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                unhandled,
+                prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(CaptureUnhandledExceptionPrefix)),
+                postfix: null,
+                logger,
+                "CrashGuard: K.KI::A(object, UnhandledExceptionEventArgs) [local crash reports]"))
             {
-                harmony.Patch(
-                    unhandled,
-                    prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(CaptureUnhandledExceptionPrefix)));
-                logger.Info("CrashGuard: Patched K.KI::A(object, UnhandledExceptionEventArgs) for local crash reports.");
                 patched++;
-            }
-            else
-            {
-                logger.Warn("CrashGuard: Could not find K.KI::A(object, UnhandledExceptionEventArgs).");
             }
 
             // 3. Redirect minidump output directory to onrailed\logs\: K.KI::A(string, string, List<string>)
@@ -73,17 +70,15 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: true,
                 returnType: typeof(void),
                 typeof(string), typeof(string), typeof(List<string>));
-            if (writeDump != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                writeDump,
+                prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(RedirectDumpDirectoryPrefix)),
+                postfix: null,
+                logger,
+                "CrashGuard: K.KI::A(string, string, List<string>) [redirect minidumps to onrailed\\logs]"))
             {
-                harmony.Patch(
-                    writeDump,
-                    prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(RedirectDumpDirectoryPrefix)));
-                logger.Info("CrashGuard: Patched K.KI::A(string, string, List<string>) to redirect minidumps to onrailed\\logs.");
                 patched++;
-            }
-            else
-            {
-                logger.Warn("CrashGuard: Could not find K.KI::A(string, string, List<string>).");
             }
 
             // 4. Suppress /statEvent analytics telemetry: M.Mt::A(string)
@@ -94,44 +89,75 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(void),
                 typeof(string));
-            if (statEvent != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                statEvent,
+                prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(BlockStatEventPrefix)),
+                postfix: null,
+                logger,
+                "TelemetryGuard: M.Mt::A(string) [suppress /statEvent analytics]"))
             {
-                harmony.Patch(
-                    statEvent,
-                    prefix: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(BlockStatEventPrefix)));
-                logger.Info("TelemetryGuard: Patched M.Mt::A(string) to suppress /statEvent analytics.");
                 patched++;
-            }
-            else
-            {
-                logger.Warn("TelemetryGuard: Could not find M.Mt::A(string).");
             }
 
             return patched;
         }
 
-        private static bool BlockCrashDumperPrefix(string __0)
+        private static bool BlockCrashDumperPrefix(string __0, bool __1, List<string> __2)
         {
-            _logger?.Warn("CrashGuard: Intercepted and blocked UnrailedCrashDumper launch/upload.");
-            _session?.WriteCrashReport("CrashDumper upload intercepted", __0);
+            try
+            {
+                string fileList = __2 != null && __2.Count > 0 ? string.Join(", ", __2) : "<none>";
+                _logger?.Warn(
+                    "CrashGuard: Intercepted and blocked UnrailedCrashDumper upload (id=" +
+                    (__0 ?? "<null>") + ", optIn=" + __1 + ", files=[" + fileList + "]).");
+            }
+            catch
+            {
+            }
             return false;
         }
 
-        private static void CaptureUnhandledExceptionPrefix(UnhandledExceptionEventArgs __1)
+        private static bool CaptureUnhandledExceptionPrefix(UnhandledExceptionEventArgs __1)
         {
-            object exObj = __1 != null ? __1.ExceptionObject : null;
-            if (exObj != null)
+            try
             {
-                _session?.WriteCrashReport("AppDomain.UnhandledException", exObj);
+                if (__1 != null && __1.ExceptionObject != null)
+                {
+                    string context = __1.IsTerminating
+                        ? "AppDomain.UnhandledException"
+                        : "AppDomain.ProcessExit (ExitCode=" + Environment.ExitCode + ")";
+                    _session?.WriteCrashReport(context, __1.ExceptionObject);
+                    return true;
+                }
+
+                // Non-terminating ProcessExit invoked with null ExceptionObject (e.g. intentional Exit(1)):
+                // avoid generating multi-hundred-MB .full.dmp files.
+                if (__1 != null && !__1.IsTerminating && __1.ExceptionObject == null)
+                {
+                    _logger?.Warn("CrashGuard: Process exiting with non-zero ExitCode=" + Environment.ExitCode + " (no exception object); skipping minidump.");
+                    return false;
+                }
             }
+            catch
+            {
+            }
+            return true;
         }
 
         private static void RedirectDumpDirectoryPrefix(ref string __0)
         {
-            if (!string.IsNullOrEmpty(_localLogsDir))
+            try
             {
-                __0 = _localLogsDir;
-                _logger?.Info("CrashGuard: Redirected minidump output directory to '" + _localLogsDir + "'.");
+                if (!string.IsNullOrEmpty(_localLogsDir))
+                {
+                    Directory.CreateDirectory(_localLogsDir);
+                    __0 = _localLogsDir;
+                    _logger?.Info("CrashGuard: Redirected minidump output directory to '" + _localLogsDir + "'.");
+                }
+            }
+            catch
+            {
             }
         }
 

@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.IO;
-using System.Text;
 using Newtonsoft.Json;
 using OnRailed.Api;
 using OnRailed.Runtime.Manifest;
@@ -30,21 +30,38 @@ namespace OnRailed.Runtime.Loader
             Manifest = manifest;
             Version = version;
             Environment = environment;
-            Metadata = manifest.ToMetadata(environment);
+            Metadata = manifest.ToMetadata(version, environment);
+        }
+    }
+
+    public sealed class ModDiscoveryResult
+    {
+        public IReadOnlyList<DiscoveredMod> DiscoveredMods { get; }
+        public IReadOnlyList<RejectedMod> RejectedMods { get; }
+
+        public ModDiscoveryResult(List<DiscoveredMod> discoveredMods, List<RejectedMod> rejectedMods)
+        {
+            DiscoveredMods = new ReadOnlyCollection<DiscoveredMod>(discoveredMods);
+            RejectedMods = new ReadOnlyCollection<RejectedMod>(rejectedMods);
         }
     }
 
     public static class ModDiscovery
     {
-        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-
         public static List<DiscoveredMod> Discover(string modsDirectory, IModLogger logger)
         {
+            return new List<DiscoveredMod>(DiscoverWithRejections(modsDirectory, logger).DiscoveredMods);
+        }
+
+        public static ModDiscoveryResult DiscoverWithRejections(string modsDirectory, IModLogger logger)
+        {
             var results = new List<DiscoveredMod>();
+            var rejected = new List<RejectedMod>();
+
             if (string.IsNullOrEmpty(modsDirectory) || !Directory.Exists(modsDirectory))
             {
                 logger?.Info("No mods directory found at: " + modsDirectory);
-                return results;
+                return new ModDiscoveryResult(results, rejected);
             }
 
             string[] subDirs = Directory.GetDirectories(modsDirectory);
@@ -67,17 +84,19 @@ namespace OnRailed.Runtime.Loader
 
                 try
                 {
-                    string json = File.ReadAllText(manifestPath, Utf8NoBom);
+                    // Default UTF-8 encoding handles optional UTF-8 BOM safely.
+                    string json = File.ReadAllText(manifestPath);
                     ModManifest manifest = JsonConvert.DeserializeObject<ModManifest>(json);
                     if (manifest == null)
                     {
-                        logger?.Warn("Skipping empty manifest: " + manifestPath);
+                        rejected.Add(new RejectedMod(folderName, "Empty manifest at '" + manifestPath + "'."));
                         continue;
                     }
 
                     if (!manifest.TryValidate(out SemVersion parsedVersion, out ModEnvironment parsedEnv, out string error))
                     {
-                        logger?.Error("Invalid manifest '" + manifestPath + "': " + error);
+                        string displayId = ModManifest.IsValidModId(manifest.Id) ? manifest.Id : folderName;
+                        rejected.Add(new RejectedMod(displayId, "Invalid manifest '" + manifestPath + "': " + error));
                         continue;
                     }
 
@@ -85,11 +104,11 @@ namespace OnRailed.Runtime.Loader
                 }
                 catch (Exception ex)
                 {
-                    logger?.Error("Failed to parse manifest '" + manifestPath + "'.", ex);
+                    rejected.Add(new RejectedMod(folderName, "Failed to parse manifest '" + manifestPath + "': " + ex.Message));
                 }
             }
 
-            return results;
+            return new ModDiscoveryResult(results, rejected);
         }
     }
 }

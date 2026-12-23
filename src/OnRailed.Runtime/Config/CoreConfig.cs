@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Newtonsoft.Json;
 using OnRailed.Api;
 
@@ -42,7 +43,8 @@ namespace OnRailed.Runtime.Config
             {
                 try
                 {
-                    string json = File.ReadAllText(configPath, Utf8NoBom);
+                    // Default UTF-8 encoding handles optional UTF-8 BOM safely.
+                    string json = File.ReadAllText(configPath);
                     CoreConfig loaded = JsonConvert.DeserializeObject<CoreConfig>(json);
                     if (loaded != null)
                     {
@@ -55,7 +57,6 @@ namespace OnRailed.Runtime.Config
                 }
                 catch
                 {
-                    // Fall back to defaults below and leave corrupted file untouched? Rewrite only when missing.
                     return new CoreConfig();
                 }
             }
@@ -73,15 +74,51 @@ namespace OnRailed.Runtime.Config
                 Directory.CreateDirectory(dir);
             }
 
-            string tmpPath = path + ".tmp";
-            File.WriteAllText(tmpPath, content, Utf8NoBom);
-            if (File.Exists(path))
+            string tmpPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                File.Replace(tmpPath, path, destinationBackupFileName: null);
+                File.WriteAllText(tmpPath, content, Utf8NoBom);
+
+                const int maxAttempts = 3;
+                for (int attempt = 1; attempt <= maxAttempts; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(path))
+                        {
+                            File.Replace(tmpPath, path, destinationBackupFileName: null);
+                        }
+                        else
+                        {
+                            File.Move(tmpPath, path);
+                        }
+                        return;
+                    }
+                    catch (IOException) when (attempt < maxAttempts)
+                    {
+                        Thread.Sleep(15);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        break;
+                    }
+                }
+
+                // Fallback for symlinks, cloud-synced files, or transient ReplaceFileW restrictions.
+                File.WriteAllText(path, content, Utf8NoBom);
             }
-            else
+            finally
             {
-                File.Move(tmpPath, path);
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch
+                {
+                }
             }
         }
     }

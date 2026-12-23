@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
-using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OnRailed.Api;
@@ -12,14 +12,26 @@ namespace OnRailed.Runtime.Config
 {
     public sealed class JsonModConfig : IModConfig
     {
-        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         private readonly object _sync = new object();
         private readonly string _filePath;
         private readonly IModLogger _logger;
         private readonly Dictionary<string, IConfigEntry> _entries = new Dictionary<string, IConfigEntry>(StringComparer.Ordinal);
         private JObject _root = new JObject();
+        private bool _isDirty;
+        private bool _hadCorruptLoad;
 
         public string FilePath => _filePath;
+
+        public bool IsDirty
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _isDirty;
+                }
+            }
+        }
 
         public IReadOnlyCollection<IConfigEntry> Entries
         {
@@ -74,9 +86,16 @@ namespace OnRailed.Runtime.Config
                         ", not " + typeof(T).FullName + ".");
                 }
 
-                T initialValue = ReadValueOrDefault(section, key, defaultValue);
-                var entry = new ConfigEntry<T>(section, key, defaultValue, initialValue, description ?? string.Empty, syncPolicy);
+                bool loadedFromDisk = TryReadBoxedValue(section, key, typeof(T), out object diskValue);
+                T initialValue = loadedFromDisk ? (T)diskValue : CloneValue(defaultValue);
+                var entry = new ConfigEntry<T>(this, section, key, defaultValue, initialValue, description ?? string.Empty, syncPolicy);
                 _entries[compositeKey] = entry;
+
+                if (!loadedFromDisk && !_hadCorruptLoad)
+                {
+                    _isDirty = true;
+                }
+
                 UpdateRootEntry(entry);
                 return entry;
             }
@@ -84,21 +103,44 @@ namespace OnRailed.Runtime.Config
 
         public void Save()
         {
-            string json;
             lock (_sync)
             {
                 foreach (IConfigEntry entry in _entries.Values)
                 {
                     UpdateRootEntry(entry);
                 }
-                json = _root.ToString(Formatting.Indented);
-            }
 
-            CoreConfig.WriteAtomic(_filePath, json);
+                string json = _root.ToString(Formatting.Indented);
+                CoreConfig.WriteAtomic(_filePath, json);
+                _isDirty = false;
+                _hadCorruptLoad = false;
+            }
+        }
+
+        internal void SaveIfDirty()
+        {
+            lock (_sync)
+            {
+                if (!_isDirty || _hadCorruptLoad)
+                {
+                    return;
+                }
+
+                foreach (IConfigEntry entry in _entries.Values)
+                {
+                    UpdateRootEntry(entry);
+                }
+
+                string json = _root.ToString(Formatting.Indented);
+                CoreConfig.WriteAtomic(_filePath, json);
+                _isDirty = false;
+            }
         }
 
         public void Reload()
         {
+            var callbacks = new List<Action>();
+
             lock (_sync)
             {
                 LoadFromDisk();
@@ -106,18 +148,49 @@ namespace OnRailed.Runtime.Config
                 {
                     if (TryReadBoxedValue(entry.Section, entry.Key, entry.ValueType, out object value))
                     {
-                        entry.BoxedValue = value;
+                        if (entry is IConfigEntryInternal internalEntry)
+                        {
+                            Action cb = internalEntry.SetValueSilently(value);
+                            if (cb != null) callbacks.Add(cb);
+                        }
                     }
                     else
                     {
-                        entry.ResetToDefault();
+                        if (entry is IConfigEntryInternal internalEntry)
+                        {
+                            Action cb = internalEntry.ResetToDefaultSilently();
+                            if (cb != null) callbacks.Add(cb);
+                        }
                     }
                 }
+                _isDirty = false;
+            }
+
+            // Invoke ValueChanged outside _sync lock to prevent lock-inversion deadlocks
+            for (int i = 0; i < callbacks.Count; i++)
+            {
+                try
+                {
+                    callbacks[i]();
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn("Config ValueChanged handler threw during Reload(): " + ex.Message);
+                }
+            }
+        }
+
+        private void MarkDirty()
+        {
+            lock (_sync)
+            {
+                _isDirty = true;
             }
         }
 
         private void LoadFromDisk()
         {
+            _hadCorruptLoad = false;
             if (!File.Exists(_filePath))
             {
                 _root = new JObject();
@@ -126,26 +199,29 @@ namespace OnRailed.Runtime.Config
 
             try
             {
-                string raw = File.ReadAllText(_filePath, Utf8NoBom);
+                // Default UTF-8 encoding handles optional UTF-8 BOM safely.
+                string raw = File.ReadAllText(_filePath);
                 _root = string.IsNullOrWhiteSpace(raw) ? new JObject() : JObject.Parse(raw);
             }
             catch (Exception ex)
             {
-                if (_logger != null)
-                {
-                    _logger.Warn("Failed to parse config '" + _filePath + "'; using defaults: " + ex.Message);
-                }
+                _hadCorruptLoad = true;
+                BackupCorruptFile();
+                _logger?.Warn("Failed to parse config '" + _filePath + "'; backed up corrupt file and using defaults: " + ex.Message);
                 _root = new JObject();
             }
         }
 
-        private T ReadValueOrDefault<T>(string section, string key, T defaultValue)
+        private void BackupCorruptFile()
         {
-            if (TryReadBoxedValue(section, key, typeof(T), out object value))
+            try
             {
-                return (T)value;
+                string backupPath = _filePath + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".bak";
+                File.Copy(_filePath, backupPath, overwrite: false);
             }
-            return defaultValue;
+            catch
+            {
+            }
         }
 
         private bool TryReadBoxedValue(string section, string key, Type valueType, out object value)
@@ -168,15 +244,16 @@ namespace OnRailed.Runtime.Config
 
             try
             {
-                value = valueToken.ToObject(valueType);
+                value = valueToken.Type == JTokenType.Null ? null : valueToken.ToObject(valueType);
+                if (value == null && valueType.IsValueType && Nullable.GetUnderlyingType(valueType) == null)
+                {
+                    return false;
+                }
                 return true;
             }
             catch (Exception ex)
             {
-                if (_logger != null)
-                {
-                    _logger.Warn("Config value '" + section + "." + key + "' could not convert to " + valueType.Name + ": " + ex.Message);
-                }
+                _logger?.Warn("Config value '" + section + "." + key + "' could not convert to " + valueType.Name + ": " + ex.Message);
                 return false;
             }
         }
@@ -200,8 +277,25 @@ namespace OnRailed.Runtime.Config
             sectionObj[entry.Key] = entryObj;
         }
 
-        private sealed class ConfigEntry<T> : IConfigEntry<T>
+        private static T CloneValue<T>(T value)
         {
+            if (value == null || typeof(T).IsValueType || typeof(T) == typeof(string))
+            {
+                return value;
+            }
+
+            return JToken.FromObject(value).ToObject<T>();
+        }
+
+        private interface IConfigEntryInternal
+        {
+            Action SetValueSilently(object value);
+            Action ResetToDefaultSilently();
+        }
+
+        private sealed class ConfigEntry<T> : IConfigEntry<T>, IConfigEntryInternal
+        {
+            private readonly JsonModConfig _owner;
             private T _value;
 
             public string Section { get; }
@@ -224,6 +318,7 @@ namespace OnRailed.Runtime.Config
                         return;
                     }
                     _value = value;
+                    _owner.MarkDirty();
                     ValueChanged?.Invoke(this, value);
                 }
             }
@@ -231,11 +326,19 @@ namespace OnRailed.Runtime.Config
             public object BoxedValue
             {
                 get => Value;
-                set => Value = value is T typed ? typed : (T)Convert.ChangeType(value, typeof(T));
+                set => Value = ConvertToType(value);
             }
 
-            public ConfigEntry(string section, string key, T defaultValue, T initialValue, string description, SyncPolicy syncPolicy)
+            public ConfigEntry(
+                JsonModConfig owner,
+                string section,
+                string key,
+                T defaultValue,
+                T initialValue,
+                string description,
+                SyncPolicy syncPolicy)
             {
+                _owner = owner;
                 Section = section;
                 Key = key;
                 DefaultValue = defaultValue;
@@ -246,7 +349,66 @@ namespace OnRailed.Runtime.Config
 
             public void ResetToDefault()
             {
-                Value = DefaultValue;
+                Value = CloneValue(DefaultValue);
+            }
+
+            public Action SetValueSilently(object value)
+            {
+                T converted = ConvertToType(value);
+                if (EqualityComparer<T>.Default.Equals(_value, converted))
+                {
+                    return null;
+                }
+                _value = converted;
+                EventHandler<T> handler = ValueChanged;
+                if (handler == null) return null;
+                return () => handler(this, converted);
+            }
+
+            public Action ResetToDefaultSilently()
+            {
+                return SetValueSilently(CloneValue(DefaultValue));
+            }
+
+            private static T ConvertToType(object value)
+            {
+                if (value == null)
+                {
+                    if (!typeof(T).IsValueType || Nullable.GetUnderlyingType(typeof(T)) != null)
+                    {
+                        return default(T);
+                    }
+                    throw new InvalidCastException("Cannot assign null to non-nullable value type " + typeof(T).FullName + ".");
+                }
+
+                if (value is T direct)
+                {
+                    return direct;
+                }
+
+                Type underlying = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+
+                if (underlying.IsEnum)
+                {
+                    if (value is string enumText)
+                    {
+                        return (T)Enum.Parse(underlying, enumText, ignoreCase: true);
+                    }
+                    object numeric = Convert.ChangeType(value, Enum.GetUnderlyingType(underlying), CultureInfo.InvariantCulture);
+                    return (T)Enum.ToObject(underlying, numeric);
+                }
+
+                if (value is JToken token)
+                {
+                    return token.ToObject<T>();
+                }
+
+                if (typeof(IConvertible).IsAssignableFrom(underlying) && value is IConvertible)
+                {
+                    return (T)Convert.ChangeType(value, underlying, CultureInfo.InvariantCulture);
+                }
+
+                return JToken.FromObject(value).ToObject<T>();
             }
         }
     }

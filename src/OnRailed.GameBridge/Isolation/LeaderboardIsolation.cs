@@ -17,24 +17,29 @@ namespace OnRailed.GameBridge.Isolation
 
             // 1. M.Mr::A(string, L.LO, bool) -> Task<bool> (high-level replay/leaderboard upload)
             Type loType = unrailedPc.GetType("L.LO", throwOnError: false);
-            MethodInfo uploadReplayHigh = MethodLookup.FindMethod(
-                unrailedPc,
-                "M.Mr",
-                "A",
-                isStatic: false,
-                returnType: typeof(Task<bool>),
-                typeof(string), loType, typeof(bool));
-            if (uploadReplayHigh != null)
+            if (loType != null)
             {
-                harmony.Patch(
+                MethodInfo uploadReplayHigh = MethodLookup.FindMethod(
+                    unrailedPc,
+                    "M.Mr",
+                    "A",
+                    isStatic: false,
+                    returnType: typeof(Task<bool>),
+                    typeof(string), loType, typeof(bool));
+                if (MethodLookup.TryPatch(
+                    harmony,
                     uploadReplayHigh,
-                    prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockTaskBoolPrefix)));
-                logger.Info("LeaderboardGuard: Patched M.Mr::A(string, L.LO, bool) to block replay/leaderboard uploads.");
-                patched++;
+                    prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockTaskBoolPrefix)),
+                    postfix: null,
+                    logger,
+                    "LeaderboardGuard: M.Mr::A(string, L.LO, bool) [block replay/leaderboard upload]"))
+                {
+                    patched++;
+                }
             }
             else
             {
-                logger.Warn("LeaderboardGuard: Could not find M.Mr::A(string, L.LO, bool).");
+                logger.Warn("LeaderboardGuard: Could not find type L.LO; skipping M.Mr::A(string, L.LO, bool).");
             }
 
             // 2. M.Mr::A(string, string, string, byte[]) -> string (HTTP POST /uploadReplay)
@@ -45,17 +50,15 @@ namespace OnRailed.GameBridge.Isolation
                 isStatic: false,
                 returnType: typeof(string),
                 typeof(string), typeof(string), typeof(string), typeof(byte[]));
-            if (uploadReplayRaw != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                uploadReplayRaw,
+                prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockStringReturnPrefix)),
+                postfix: null,
+                logger,
+                "LeaderboardGuard: M.Mr::A(string, string, string, byte[]) [block /uploadReplay POST]"))
             {
-                harmony.Patch(
-                    uploadReplayRaw,
-                    prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockStringReturnPrefix)));
-                logger.Info("LeaderboardGuard: Patched M.Mr::A(string, string, string, byte[]) to block /uploadReplay POST.");
                 patched++;
-            }
-            else
-            {
-                logger.Warn("LeaderboardGuard: Could not find M.Mr::A(string, string, string, byte[]).");
             }
 
             // 3. M.Mr::a() -> void (startup .notsubmitted uploader)
@@ -65,12 +68,14 @@ namespace OnRailed.GameBridge.Isolation
                 "a",
                 isStatic: false,
                 returnType: typeof(void));
-            if (startupUpload != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                startupUpload,
+                prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockVoidPrefix)),
+                postfix: null,
+                logger,
+                "LeaderboardGuard: M.Mr::a() [block background replay queue upload]"))
             {
-                harmony.Patch(
-                    startupUpload,
-                    prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockVoidPrefix)));
-                logger.Info("LeaderboardGuard: Patched M.Mr::a() to block background replay queue upload.");
                 patched++;
             }
 
@@ -81,12 +86,14 @@ namespace OnRailed.GameBridge.Isolation
                 "C",
                 isStatic: true,
                 returnType: typeof(void));
-            if (retryUpload != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                retryUpload,
+                prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockVoidPrefix)),
+                postfix: null,
+                logger,
+                "LeaderboardGuard: g.gy::C() [block .notsubmitted replay retry upload]"))
             {
-                harmony.Patch(
-                    retryUpload,
-                    prefix: new HarmonyMethod(typeof(LeaderboardIsolation), nameof(BlockVoidPrefix)));
-                logger.Info("LeaderboardGuard: Patched g.gy::C() to block .notsubmitted replay retry upload.");
                 patched++;
             }
 
