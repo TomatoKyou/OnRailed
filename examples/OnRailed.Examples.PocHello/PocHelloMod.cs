@@ -2,21 +2,29 @@ using System;
 using System.Reflection;
 using HarmonyLib;
 using OnRailed.Api;
+using OnRailed.Api.Config;
 
 namespace PocHello
 {
     public sealed class PocHelloMod : IModEntrypoint
     {
         private const string HarmonyId = "onrailed.poc.hello";
-        private const string VerifiedWindowTitle = "Unrailed! [OnRailed PoC Verified]";
+        private const string DefaultWindowTitle = "Unrailed! [OnRailed PoC Verified]";
 
         private static IModLogger _logger;
+        private static IConfigEntry<string> _windowTitleConfig;
         private static MethodInfo _versionMethod;
         private static Harmony _harmony;
 
         public void OnInitialize(IModContext context)
         {
             _logger = context.Logger;
+            _windowTitleConfig = context.Config.Bind(
+                "General",
+                "WindowTitle",
+                DefaultWindowTitle,
+                "Window title applied when the game loads content.",
+                SyncPolicy.LocalOnly);
 
             Type gSType = Type.GetType("g.gS, UnrailedPC", throwOnError: true);
             MethodInfo[] methods = gSType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
@@ -71,7 +79,7 @@ namespace PocHello
 
         public void OnPostInitialize(IModPostContext context)
         {
-            context.Logger.Info("OnPostInitialize completed.");
+            context.Logger.Info("OnPostInitialize completed (loadedMods=" + context.LoadedMods.Count + ").");
         }
 
         public void OnShutdown()
@@ -123,6 +131,10 @@ namespace PocHello
                     return;
                 }
 
+                string targetTitle = _windowTitleConfig != null && !string.IsNullOrEmpty(_windowTitleConfig.Value)
+                    ? _windowTitleConfig.Value
+                    : DefaultWindowTitle;
+
                 PropertyInfo windowProp = gameInstance.GetType().GetProperty("Window", BindingFlags.Public | BindingFlags.Instance);
                 object window = windowProp != null ? windowProp.GetValue(gameInstance, null) : null;
                 if (window == null)
@@ -137,9 +149,9 @@ namespace PocHello
                 }
 
                 string currentTitle = titleProp.GetValue(window, null) as string;
-                if (logAlways || !string.Equals(currentTitle, VerifiedWindowTitle, StringComparison.Ordinal))
+                if (logAlways || !string.Equals(currentTitle, targetTitle, StringComparison.Ordinal))
                 {
-                    titleProp.SetValue(window, VerifiedWindowTitle, null);
+                    titleProp.SetValue(window, targetTitle, null);
                     string actualTitle = titleProp.GetValue(window, null) as string;
                     _logger.Info("Set Game.Window.Title = \"" + actualTitle + "\"");
                 }

@@ -7,6 +7,7 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>portable</DebugType>
+    <UnrailedGameDir Condition="'$(UnrailedGameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Unrailed</UnrailedGameDir>
   </PropertyGroup>
 
   <ItemGroup>

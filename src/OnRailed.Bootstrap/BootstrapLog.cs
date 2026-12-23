@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -8,7 +9,10 @@ namespace OnRailed.Bootstrap
     {
         private static readonly object Sync = new object();
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        private static string _logPath;
+        private static readonly List<string> Buffer = new List<string>();
+        private static string _fallbackPath;
+        private static bool _handedOff;
+        private static Action<string, string, string, Exception> _sink;
 
         internal static void Initialize(string gameRoot)
         {
@@ -16,20 +20,35 @@ namespace OnRailed.Bootstrap
             {
                 string logDir = Path.Combine(gameRoot, "onrailed", "logs");
                 Directory.CreateDirectory(logDir);
-                _logPath = Path.Combine(logDir, "poc.log");
+                _fallbackPath = Path.Combine(logDir, "bootstrap-fallback.log");
+                Buffer.Clear();
+                _handedOff = false;
 
-                string header = string.Format(
-                    "[{0}] [INFO] [Bootstrap] === OnRailed PoC session started (PID={1}) ==={2}",
-                    FormatTimestamp(),
-                    System.Diagnostics.Process.GetCurrentProcess().Id,
-                    Environment.NewLine);
+                Buffer.Add(FormatLine(
+                    "INFO",
+                    "Bootstrap",
+                    "=== OnRailed session started (PID=" + System.Diagnostics.Process.GetCurrentProcess().Id + ") ===",
+                    null));
+            }
+        }
 
-                using (var fs = new FileStream(_logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
-                using (var writer = new StreamWriter(fs, Utf8NoBom))
-                {
-                    writer.Write(header);
-                    writer.Flush();
-                }
+        internal static string[] DrainBufferedLines()
+        {
+            lock (Sync)
+            {
+                string[] lines = Buffer.ToArray();
+                Buffer.Clear();
+                _handedOff = true;
+                return lines;
+            }
+        }
+
+        internal static void AttachSink(Action<string, string, string, Exception> sink)
+        {
+            lock (Sync)
+            {
+                _sink = sink;
+                _handedOff = true;
             }
         }
 
@@ -58,11 +77,11 @@ namespace OnRailed.Bootstrap
             Write("ERROR", source, message, exception);
         }
 
-        private static void Write(string level, string source, string message, Exception exception)
+        internal static void FlushFallback(Exception fatalException)
         {
             lock (Sync)
             {
-                if (string.IsNullOrEmpty(_logPath))
+                if (string.IsNullOrEmpty(_fallbackPath))
                 {
                     return;
                 }
@@ -70,37 +89,84 @@ namespace OnRailed.Bootstrap
                 try
                 {
                     var sb = new StringBuilder();
-                    sb.Append('[')
-                      .Append(FormatTimestamp())
-                      .Append("] [")
-                      .Append(level)
-                      .Append("] [")
-                      .Append(source ?? "Bootstrap")
-                      .Append("] ")
-                      .AppendLine(message ?? string.Empty);
-
-                    if (exception != null)
+                    for (int i = 0; i < Buffer.Count; i++)
                     {
-                        sb.AppendLine(exception.ToString());
+                        sb.AppendLine(Buffer[i]);
                     }
-
-                    using (var fs = new FileStream(_logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-                    using (var writer = new StreamWriter(fs, Utf8NoBom))
+                    if (fatalException != null)
                     {
-                        writer.Write(sb.ToString());
-                        writer.Flush();
+                        sb.AppendLine(FormatLine("FATAL", "Bootstrap", "Runtime handoff failed.", fatalException));
                     }
+                    File.WriteAllText(_fallbackPath, sb.ToString(), Utf8NoBom);
                 }
                 catch
                 {
-                    // Avoid secondary crashes during bootstrap logging.
                 }
             }
         }
 
-        private static string FormatTimestamp()
+        private static void Write(string level, string source, string message, Exception exception)
         {
-            return DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+            Action<string, string, string, Exception> activeSink;
+            lock (Sync)
+            {
+                if (!_handedOff)
+                {
+                    Buffer.Add(FormatLine(level, source, message, exception));
+                    return;
+                }
+                activeSink = _sink;
+            }
+
+            if (activeSink != null)
+            {
+                try
+                {
+                    activeSink(level, source ?? "Bootstrap", message ?? string.Empty, exception);
+                    return;
+                }
+                catch
+                {
+                }
+            }
+
+            string line = FormatLine(level, source, message, exception);
+            lock (Sync)
+            {
+                if (!string.IsNullOrEmpty(_fallbackPath))
+                {
+                    try
+                    {
+                        using (var fs = new FileStream(_fallbackPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                        using (var writer = new StreamWriter(fs, Utf8NoBom))
+                        {
+                            writer.WriteLine(line);
+                            writer.Flush();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private static string FormatLine(string level, string source, string message, Exception exception)
+        {
+            string line = string.Format(
+                "[{0}] [{1}] [T{2}] [{3}] {4}",
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                level,
+                System.Threading.Thread.CurrentThread.ManagedThreadId,
+                source ?? "Bootstrap",
+                message ?? string.Empty);
+
+            if (exception != null)
+            {
+                line += Environment.NewLine + exception;
+            }
+
+            return line;
         }
     }
 }

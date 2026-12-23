@@ -4,6 +4,8 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Mono.Cecil;
+using OnRailed.GameBridge;
+using OnRailed.Runtime;
 
 namespace OnRailed.Bootstrap
 {
@@ -202,8 +204,37 @@ namespace OnRailed.Bootstrap
                 "Bootstrap",
                 "Unpatched Assembly.Load(byte[]) one-shot hook (" + BootstrapHarmonyId + ").");
 
-            // Step C: Boot minimal PoC mod loader
-            OnRailedKernel.Boot(_gameRoot, __result);
+            // Step C: Boot OnRailed.Runtime & OnRailed.GameBridge (NoInlining keeps early JIT clean)
+            BootRuntime(_gameRoot, __result);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void BootRuntime(string gameRoot, Assembly unrailedPcAssembly)
+        {
+            try
+            {
+                RuntimeSession session = OnRailedRuntimeHost.PrepareSession(gameRoot, BootstrapLog.DrainBufferedLines());
+                BootstrapLog.AttachSink((level, source, message, ex) =>
+                {
+                    OnRailed.Api.LogLevel parsed = OnRailed.Api.LogLevel.Info;
+                    Enum.TryParse(level, ignoreCase: true, out parsed);
+                    session.LogManager.Write(parsed, source, message, ex);
+                });
+                try
+                {
+                    OnRailedGameBridge.Initialize(session, unrailedPcAssembly);
+                    OnRailedRuntimeHost.LoadAndInitializeMods(session);
+                }
+                catch (Exception ex)
+                {
+                    session.CreateLogger("Bootstrap").Fatal("Failed during GameBridge/mod initialization.", ex);
+                    session.WriteCrashReport("Bootstrap.BootRuntime", ex);
+                }
+            }
+            catch (Exception ex)
+            {
+                BootstrapLog.FlushFallback(ex);
+            }
         }
 
         private static int CountTypesRecursive(Mono.Collections.Generic.Collection<TypeDefinition> types)

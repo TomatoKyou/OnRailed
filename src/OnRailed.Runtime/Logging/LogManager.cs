@@ -1,0 +1,244 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+using OnRailed.Api;
+
+namespace OnRailed.Runtime.Logging
+{
+    public sealed class LogManager
+    {
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        private readonly object _sync = new object();
+        private readonly string _logsDir;
+        private readonly string _latestLogPath;
+        private readonly LogLevel _minLevel;
+
+        public string LogsDirectory => _logsDir;
+        public string LatestLogPath => _latestLogPath;
+        public LogLevel MinLevel => _minLevel;
+
+        private LogManager(string logsDir, string latestLogPath, LogLevel minLevel)
+        {
+            _logsDir = logsDir;
+            _latestLogPath = latestLogPath;
+            _minLevel = minLevel;
+        }
+
+        public static LogManager Initialize(
+            string gameRoot,
+            LogLevel minLevel,
+            int maxArchivedLogs,
+            IEnumerable<string> earlyBootstrapLines)
+        {
+            string logsDir = Path.Combine(gameRoot, "onrailed", "logs");
+            Directory.CreateDirectory(logsDir);
+
+            string latestPath = Path.Combine(logsDir, "latest.log");
+            RotateExistingLog(logsDir, latestPath, maxArchivedLogs);
+
+            var manager = new LogManager(logsDir, latestPath, minLevel);
+
+            var sb = new StringBuilder();
+            if (earlyBootstrapLines != null)
+            {
+                foreach (string line in earlyBootstrapLines)
+                {
+                    if (!string.IsNullOrEmpty(line))
+                    {
+                        sb.AppendLine(line);
+                    }
+                }
+            }
+
+            manager.AppendRaw(sb.ToString());
+            return manager;
+        }
+
+        public IModLogger CreateLogger(string source)
+        {
+            return new ScopedLogger(this, string.IsNullOrEmpty(source) ? "Runtime" : source);
+        }
+
+        public string WriteCrashReport(
+            string context,
+            object exceptionObject,
+            string gameBuildId,
+            string frameworkVersion,
+            IReadOnlyList<ModMetadata> activeMods)
+        {
+            string fileName = "crash-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log";
+            string crashPath = Path.Combine(_logsDir, fileName);
+
+            var sb = new StringBuilder();
+            sb.AppendLine("=== OnRailed Local Crash Report ===");
+            sb.AppendLine("Timestamp: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"));
+            sb.AppendLine("Context: " + (context ?? "<unknown>"));
+            sb.AppendLine("OnRailed Version: " + (frameworkVersion ?? "<unknown>"));
+            sb.AppendLine("Game BuildID: " + (gameBuildId ?? "<unknown>"));
+            sb.AppendLine("CLR Version: " + Environment.Version + " (x64=" + Environment.Is64BitProcess + ")");
+            sb.AppendLine("PID: " + System.Diagnostics.Process.GetCurrentProcess().Id);
+            sb.AppendLine();
+            sb.AppendLine("Active Mods (" + (activeMods != null ? activeMods.Count : 0) + "):");
+            if (activeMods != null && activeMods.Count > 0)
+            {
+                for (int i = 0; i < activeMods.Count; i++)
+                {
+                    ModMetadata mod = activeMods[i];
+                    sb.AppendLine("  - " + mod.Id + " v" + mod.Version + " (" + mod.Environment + ")");
+                }
+            }
+            else
+            {
+                sb.AppendLine("  (none)");
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("Exception:");
+            sb.AppendLine(exceptionObject != null ? exceptionObject.ToString() : "<null>");
+
+            lock (_sync)
+            {
+                try
+                {
+                    File.WriteAllText(crashPath, sb.ToString(), Utf8NoBom);
+                }
+                catch
+                {
+                    // Never throw out of crash reporting.
+                }
+            }
+
+            Write(LogLevel.Fatal, "CrashGuard", "Crash report saved locally: " + crashPath + " (" + context + ")", exceptionObject as Exception);
+            return crashPath;
+        }
+
+        public void Write(LogLevel level, string source, string message, Exception exception)
+        {
+            if (level < _minLevel)
+            {
+                return;
+            }
+
+            var sb = new StringBuilder();
+            sb.Append('[')
+              .Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"))
+              .Append("] [")
+              .Append(level.ToString().ToUpperInvariant())
+              .Append("] [T")
+              .Append(Thread.CurrentThread.ManagedThreadId)
+              .Append("] [")
+              .Append(source)
+              .Append("] ")
+              .AppendLine(message ?? string.Empty);
+
+            if (exception != null)
+            {
+                sb.AppendLine(exception.ToString());
+            }
+
+            AppendRaw(sb.ToString());
+        }
+
+        private void AppendRaw(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+
+            lock (_sync)
+            {
+                try
+                {
+                    using (var fs = new FileStream(_latestLogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                    using (var writer = new StreamWriter(fs, Utf8NoBom))
+                    {
+                        writer.Write(text);
+                        writer.Flush();
+                    }
+                }
+                catch
+                {
+                    // Avoid recursive errors inside logger.
+                }
+            }
+        }
+
+        private static void RotateExistingLog(string logsDir, string latestPath, int maxArchivedLogs)
+        {
+            try
+            {
+                if (File.Exists(latestPath))
+                {
+                    var info = new FileInfo(latestPath);
+                    if (info.Length > 0)
+                    {
+                        string stamp = info.LastWriteTime.ToString("yyyyMMdd-HHmmss");
+                        string archivePath = Path.Combine(logsDir, "session-" + stamp + ".log");
+                        int suffix = 1;
+                        while (File.Exists(archivePath))
+                        {
+                            archivePath = Path.Combine(logsDir, "session-" + stamp + "-" + suffix + ".log");
+                            suffix++;
+                        }
+                        File.Move(latestPath, archivePath);
+                    }
+                    else
+                    {
+                        File.Delete(latestPath);
+                    }
+                }
+
+                // Create fresh empty latest.log
+                using (var fs = new FileStream(latestPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                {
+                }
+
+                if (maxArchivedLogs >= 0)
+                {
+                    string[] archives = Directory.GetFiles(logsDir, "session-*.log");
+                    if (archives.Length > maxArchivedLogs)
+                    {
+                        Array.Sort(archives, (a, b) => File.GetLastWriteTimeUtc(a).CompareTo(File.GetLastWriteTimeUtc(b)));
+                        int toDelete = archives.Length - maxArchivedLogs;
+                        for (int i = 0; i < toDelete; i++)
+                        {
+                            try
+                            {
+                                File.Delete(archives[i]);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private sealed class ScopedLogger : IModLogger
+        {
+            private readonly LogManager _manager;
+            private readonly string _source;
+
+            public ScopedLogger(LogManager manager, string source)
+            {
+                _manager = manager;
+                _source = source;
+            }
+
+            public bool IsEnabled(LogLevel level) => level >= _manager.MinLevel;
+            public void Trace(string message) => _manager.Write(LogLevel.Trace, _source, message, null);
+            public void Debug(string message) => _manager.Write(LogLevel.Debug, _source, message, null);
+            public void Info(string message) => _manager.Write(LogLevel.Info, _source, message, null);
+            public void Warn(string message) => _manager.Write(LogLevel.Warn, _source, message, null);
+            public void Error(string message, Exception exception = null) => _manager.Write(LogLevel.Error, _source, message, exception);
+            public void Fatal(string message, Exception exception = null) => _manager.Write(LogLevel.Fatal, _source, message, exception);
+        }
+    }
+}
