@@ -236,6 +236,20 @@ namespace OnRailed.GameBridge.Symbols
                     SymbolKeys.Methods.StorageFileExists,
                     FindMethod(storageType, null, false, "System.Threading.Tasks.Task`1<System.Boolean>", "System.String"));
 
+                RegisterMethod(
+                    map,
+                    SymbolKeys.Methods.StorageWriteBytes,
+                    FindMethod(storageType, null, false, "System.Void", "System.String", "System.Byte[]", "System.Int32", "System.Int32"));
+
+                MethodDefinition deleteFile = FindMethodPredicate(
+                    storageType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 1 &&
+                         m.Parameters[0].ParameterType.FullName == "System.String" &&
+                         (ReferencesString(m, "Delete") || CallsMethodContaining(m, "StorageContainer::DeleteFile")));
+                RegisterMethod(map, SymbolKeys.Methods.StorageDeleteFile, deleteFile);
+
                 // Pending queue uploader: instance void() calling Task.Run(Action)
                 MethodDefinition pendingQueue = FindMethodPredicate(
                     storageType,
@@ -308,6 +322,160 @@ namespace OnRailed.GameBridge.Symbols
                 ?? FindOuterDeclaringTypeByString(methodsByString, "RegionListRecved");
             RegisterType(map, SymbolKeys.Types.PhotonTransport, photonTransport);
 
+            if (photonTransport != null && photonBridgeType != null)
+            {
+                // Game.GetTransport (static method on Game returning an interface implemented by PhotonTransport)
+                if (gameType != null)
+                {
+                    var implementedIfaces = new HashSet<string>(StringComparer.Ordinal);
+                    for (int i = 0; i < photonTransport.Interfaces.Count; i++)
+                    {
+                        implementedIfaces.Add(photonTransport.Interfaces[i].InterfaceType.FullName);
+                    }
+
+                    MethodDefinition getTransport = FindMethodPredicate(
+                        gameType,
+                        m => m.IsStatic && m.Parameters.Count == 0 && implementedIfaces.Contains(m.ReturnType.FullName));
+                    if (getTransport != null)
+                    {
+                        RegisterMethod(map, SymbolKeys.Methods.GameGetTransport, getTransport);
+                        if (typeByFullName.TryGetValue(getTransport.ReturnType.FullName, out TypeDefinition transportIface))
+                        {
+                            RegisterType(map, SymbolKeys.Types.NetworkTransportInterface, transportIface);
+                        }
+                    }
+                }
+
+                // Event receive callback: void k.kq::A(int, byte, byte[], int)
+                RegisterMethod(
+                    map,
+                    SymbolKeys.Methods.PhotonOnEventCallback,
+                    FindMethod(photonTransport, null, false, "System.Void", "System.Int32", "System.Byte", "System.Byte[]", "System.Int32"));
+
+                // Direct (non-chunked) opRaiseEvent send wrappers calling PhotonBridge directly
+                MethodDefinition sendToPeer = FindMethodPredicate(
+                    photonTransport,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 6 &&
+                         m.Parameters[0].ParameterType.FullName == "System.Byte" &&
+                         m.Parameters[1].ParameterType.FullName == "System.Byte[]" &&
+                         m.Parameters[2].ParameterType.FullName == "System.Int32" &&
+                         m.Parameters[3].ParameterType.FullName == "System.Int32" &&
+                         m.Parameters[4].ParameterType.FullName == "System.Boolean" &&
+                         m.Parameters[5].ParameterType.FullName == "System.Int32" &&
+                         CallsAnyMethodOnType(m, photonBridgeType.FullName));
+                RegisterMethod(map, SymbolKeys.Methods.PhotonSendToPeer, sendToPeer);
+
+                MethodDefinition sendBroadcast = FindMethodPredicate(
+                    photonTransport,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 5 &&
+                         m.Parameters[0].ParameterType.FullName == "System.Byte" &&
+                         m.Parameters[1].ParameterType.FullName == "System.Byte[]" &&
+                         m.Parameters[2].ParameterType.FullName == "System.Int32" &&
+                         m.Parameters[3].ParameterType.FullName == "System.Int32" &&
+                         m.Parameters[4].ParameterType.FullName == "System.Boolean" &&
+                         CallsAnyMethodOnType(m, photonBridgeType.FullName));
+                RegisterMethod(map, SymbolKeys.Methods.PhotonSendBroadcast, sendBroadcast);
+
+                // Disconnect: void() called right after "Disconnect because of Dispose()" in Dispose helper
+                MethodDefinition disposeHelper = FindMethodPredicate(
+                    photonTransport,
+                    m => !m.IsStatic && ReferencesString(m, "Disconnect because of Dispose()"));
+                MethodDefinition disconnectMethod = FindCalleeMatching(
+                    disposeHelper,
+                    typeByFullName,
+                    m => !m.IsStatic &&
+                         string.Equals(m.DeclaringType.FullName, photonTransport.FullName, StringComparison.Ordinal) &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         CallsAnyMethodOnType(m, photonBridgeType.FullName));
+                RegisterMethod(map, SymbolKeys.Methods.PhotonDisconnect, disconnectMethod);
+
+                // IsHost: bool() called inside room-player-count updater (which calls setRoomPlayerCountAndScore wrapper)
+                MethodDefinition isHostMethod = null;
+                MethodDefinition setCountWrapper = FindWrapperCallingPInvoke(photonBridgeType, "setRoomPlayerCountAndScore", "System.Boolean", 2);
+                if (setCountWrapper != null)
+                {
+                    MethodDefinition roomUpdater = FindMethodPredicate(
+                        photonTransport,
+                        m => !m.IsStatic && m.Parameters.Count == 0 && CallsExactMethod(m, setCountWrapper));
+                    isHostMethod = FindCalleeMatching(
+                        roomUpdater,
+                        typeByFullName,
+                        m => !m.IsStatic &&
+                             string.Equals(m.DeclaringType.FullName, photonTransport.FullName, StringComparison.Ordinal) &&
+                             m.ReturnType.FullName == "System.Boolean" &&
+                             m.Parameters.Count == 0 &&
+                             !CallsAnyMethodOnType(m, photonBridgeType.FullName));
+                    RegisterMethod(map, SymbolKeys.Methods.PhotonIsHost, isHostMethod);
+                }
+
+                // GetLocalPeerId: int() on PhotonTransport calling PhotonBridge wrapper for PInvoke "getIdInRoom"
+                MethodDefinition getIdWrapper = FindWrapperCallingPInvoke(photonBridgeType, "getIdInRoom", "System.Int32", 0);
+                if (getIdWrapper != null)
+                {
+                    MethodDefinition getLocalPeerId = FindMethodPredicate(
+                        photonTransport,
+                        m => !m.IsStatic &&
+                             m.ReturnType.FullName == "System.Int32" &&
+                             m.Parameters.Count == 0 &&
+                             m.HasBody &&
+                             m.Body.Instructions.Count <= 12 &&
+                             CallsExactMethod(m, getIdWrapper));
+                    RegisterMethod(map, SymbolKeys.Methods.PhotonGetLocalPeerId, getLocalPeerId);
+                }
+
+                // PhotonRoomPeer (i.in) & PhotonTransport.GetRoomPeers (k.kq::L() -> IReadOnlyCollection<i.in>)
+                MethodDefinition getPeerById = FindMethodPredicate(
+                    photonTransport,
+                    m => !m.IsStatic &&
+                         m.Parameters.Count == 1 &&
+                         m.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                         typeByFullName.ContainsKey(m.ReturnType.FullName) &&
+                         !m.ReturnType.IsValueType);
+                if (getPeerById != null && typeByFullName.TryGetValue(getPeerById.ReturnType.FullName, out TypeDefinition roomPeerType))
+                {
+                    RegisterType(map, SymbolKeys.Types.PhotonRoomPeer, roomPeerType);
+
+                    string roCollName = "System.Collections.Generic.IReadOnlyCollection`1<" + roomPeerType.FullName + ">";
+                    MethodDefinition getRoomPeers = FindMethod(photonTransport, null, false, roCollName);
+                    RegisterMethod(map, SymbolKeys.Methods.PhotonGetRoomPeers, getRoomPeers);
+
+                    for (int i = 0; i < roomPeerType.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = roomPeerType.Fields[i];
+                        if (!fd.IsStatic && fd.FieldType.FullName == "System.Int32")
+                        {
+                            RegisterField(map, SymbolKeys.Fields.PhotonRoomPeerId, fd, isStatic: false);
+                            break;
+                        }
+                    }
+
+                    // Match the native player struct bool() getter (a.an::b()) called in PhotonIsHost to the bool field stored on PhotonRoomPeer
+                    string nativeIsMasterCall = FindFirstStructBoolCall(isHostMethod);
+                    if (nativeIsMasterCall != null && getPeerById.HasBody)
+                    {
+                        var ins = getPeerById.Body.Instructions;
+                        for (int i = 0; i + 1 < ins.Count; i++)
+                        {
+                            if (ins[i].OpCode == OpCodes.Call &&
+                                ins[i].Operand is MethodReference mr &&
+                                string.Equals(mr.FullName, nativeIsMasterCall, StringComparison.Ordinal) &&
+                                ins[i + 1].OpCode == OpCodes.Stfld &&
+                                ins[i + 1].Operand is FieldReference fr &&
+                                string.Equals(fr.DeclaringType.FullName, roomPeerType.FullName, StringComparison.Ordinal))
+                            {
+                                RegisterField(map, SymbolKeys.Fields.PhotonRoomPeerIsHost, fr, isStatic: false);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             // 9. SettingsStore (h.hZ) via "enable_cross"
             if (methodsByString.TryGetValue("enable_cross", out List<MethodDefinition> crossCallers))
             {
@@ -375,10 +543,12 @@ namespace OnRailed.GameBridge.Symbols
             // 12. NetworkReplication (N.NB), EntityCreator (j.jc), SaveManager (N.NA), SessionLoader (N.No)
             RegisterType(map, SymbolKeys.Types.NetworkReplication, FindOuterDeclaringTypeByString(methodsByString, "NetworkReplication: Disposed stateTimeline"));
             TypeDefinition entityCreatorType = FindOuterDeclaringTypeByString(methodsByString, " might be missing in EntityCreator");
+            TypeDefinition entityBaseType = null;
+            MethodDefinition registerDefaults = null;
             if (entityCreatorType != null)
             {
                 RegisterType(map, SymbolKeys.Types.EntityCreator, entityCreatorType);
-                MethodDefinition registerDefaults = FindMethodPredicate(
+                registerDefaults = FindMethodPredicate(
                     entityCreatorType,
                     m => !m.IsStatic &&
                          m.IsVirtual &&
@@ -388,14 +558,126 @@ namespace OnRailed.GameBridge.Symbols
                          m.HasBody &&
                          m.Body.Instructions.Count > 50);
                 RegisterMethod(map, SymbolKeys.Methods.EntityCreatorRegisterDefaults, registerDefaults);
+
+                // void j.jc::A(ushort, Type, Func<j.jF>) -> also yields EntityBase (j.jF)
+                MethodDefinition registerSingle = FindMethodPredicate(
+                    entityCreatorType,
+                    m => !m.IsStatic &&
+                         !m.IsConstructor &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 3 &&
+                         m.Parameters[0].ParameterType.FullName == "System.UInt16" &&
+                         m.Parameters[1].ParameterType.FullName == "System.Type" &&
+                         m.Parameters[2].ParameterType is GenericInstanceType git &&
+                         git.ElementType.FullName == "System.Func`1");
+                if (registerSingle != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.EntityCreatorRegister, registerSingle);
+                    var funcGit = (GenericInstanceType)registerSingle.Parameters[2].ParameterType;
+                    if (typeByFullName.TryGetValue(funcGit.GenericArguments[0].FullName, out entityBaseType))
+                    {
+                        RegisterType(map, SymbolKeys.Types.EntityBase, entityBaseType);
+                    }
+                }
+
+                // EntityCreator dictionary fields (BEb, BEC, BEc) for live in-place resynchronization
+                for (int i = 0; i < entityCreatorType.Fields.Count; i++)
+                {
+                    FieldDefinition fd = entityCreatorType.Fields[i];
+                    if (fd.IsStatic || !(fd.FieldType is GenericInstanceType git) ||
+                        git.ElementType.FullName != "System.Collections.Generic.Dictionary`2")
+                    {
+                        continue;
+                    }
+
+                    string k = git.GenericArguments[0].FullName;
+                    string v = git.GenericArguments[1].FullName;
+                    if (k == "System.UInt16" && v == "System.Type")
+                    {
+                        RegisterField(map, SymbolKeys.Fields.EntityCreatorIdToType, fd, isStatic: false);
+                    }
+                    else if (k == "System.Type" && v == "System.UInt16")
+                    {
+                        RegisterField(map, SymbolKeys.Fields.EntityCreatorTypeToId, fd, isStatic: false);
+                    }
+                    else if (k == "System.Type" && v.StartsWith("System.Func`1<", StringComparison.Ordinal))
+                    {
+                        RegisterField(map, SymbolKeys.Fields.EntityCreatorTypeToFactory, fd, isStatic: false);
+                    }
+                }
             }
 
-            RegisterType(
-                map,
-                SymbolKeys.Types.SaveManager,
-                FindOuterDeclaringTypeByString(methodsByString, "CreateSaveGameData.WriteAll()")
-                ?? FindOuterDeclaringTypeByString(methodsByString, "ReadReplayData"));
-            RegisterType(map, SymbolKeys.Types.SessionLoader, FindOuterDeclaringTypeByString(methodsByString, "Abort loading due to missing roomInfo"));
+            TypeDefinition saveManagerType = FindOuterDeclaringTypeByString(methodsByString, "CreateSaveGameData.WriteAll()")
+                ?? FindOuterDeclaringTypeByString(methodsByString, "ReadReplayData");
+            if (saveManagerType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.SaveManager, saveManagerType);
+                MethodDefinition writeEncrypted = FindMethodPredicate(
+                    saveManagerType,
+                    m => m.ReturnType.FullName == "System.Boolean" &&
+                         m.Parameters.Count == 3 &&
+                         m.Parameters[0].ParameterType.FullName == "System.Byte[]" &&
+                         m.Parameters[1].ParameterType.FullName == "System.Int32" &&
+                         m.Parameters[2].ParameterType.FullName == "System.String");
+                RegisterMethod(map, SymbolKeys.Methods.SaveWriteEncrypted, writeEncrypted);
+
+                MethodDefinition openStream = FindMethodPredicate(
+                    saveManagerType,
+                    m => m.ReturnType.FullName == "System.IO.Stream" &&
+                         m.Parameters.Count == 1 &&
+                         m.Parameters[0].ParameterType.FullName == "System.String");
+                RegisterMethod(map, SymbolKeys.Methods.SaveOpenStream, openStream);
+            }
+
+            TypeDefinition sessionLoaderType = FindOuterDeclaringTypeByString(methodsByString, "Abort loading due to missing roomInfo");
+            if (sessionLoaderType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.SessionLoader, sessionLoaderType);
+
+                MethodDefinition loaderCtor = FindMethodPredicate(
+                    sessionLoaderType,
+                    m => m.IsConstructor &&
+                         !m.IsStatic &&
+                         m.Parameters.Count == 4 &&
+                         m.Parameters[2].ParameterType.FullName.StartsWith("System.Tuple`2<System.String,System.IO.Stream>", StringComparison.Ordinal));
+                RegisterMethod(map, SymbolKeys.Methods.SessionLoaderCtor, loaderCtor);
+
+                MethodDefinition loaderUpdate = FindMethodPredicate(
+                    sessionLoaderType,
+                    m => !m.IsStatic && ReferencesString(m, "Abort loading due to missing roomInfo"));
+                RegisterMethod(map, SymbolKeys.Methods.SessionLoaderUpdate, loaderUpdate);
+
+                MethodDefinition buildWorld = FindMethodPredicate(
+                    sessionLoaderType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Boolean" &&
+                         m.Parameters.Count == 0 &&
+                         entityCreatorType != null &&
+                         InstantiatesType(m, entityCreatorType.FullName));
+                RegisterMethod(map, SymbolKeys.Methods.SessionLoaderBuildWorld, buildWorld);
+
+                MethodDefinition loadSaveData = FindMethodPredicate(
+                    sessionLoaderType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         ReferencesString(m, "brokenSavegame.sav"));
+                RegisterMethod(map, SymbolKeys.Methods.SessionLoaderLoadSave, loadSaveData);
+
+                for (int i = 0; i < sessionLoaderType.Fields.Count; i++)
+                {
+                    FieldDefinition fd = sessionLoaderType.Fields[i];
+                    if (!fd.IsStatic &&
+                        fd.FieldType.FullName.StartsWith("System.Tuple`3<System.String,System.Byte[],System.Int32>", StringComparison.Ordinal))
+                    {
+                        RegisterField(map, SymbolKeys.Fields.SessionLoaderSaveTuple, fd, isStatic: false);
+                        break;
+                    }
+                }
+
+                // Extract exact native abort sequence symbols from "Abort loading due to missing roomInfo" in SessionLoader.Update
+                ResolveSessionLoaderAbortSymbols(map, loaderUpdate, loadSaveData, typeByFullName);
+            }
 
             // 13. DebugMenu (I.IF) -> all 15 vanilla wagons, WagonBase (P.PL), WagonTypeEnum (H.HH),
             //     TrainSystem (N.NV), StatisticsDispatcher (m.mQ), BiomeEnum (h.hc), BiomeSelector (h.hC)
@@ -623,6 +905,14 @@ namespace OnRailed.GameBridge.Symbols
             }
 
             // Validate required symbols (types and methods)
+            ResolveEntityReplicationBases(
+                map,
+                registerDefaults,
+                entityBaseType,
+                wagonBaseType,
+                trainType,
+                typeByFullName);
+
             var missing = new List<string>();
             for (int i = 0; i < SymbolKeys.RequiredTypes.Length; i++)
             {
@@ -639,6 +929,15 @@ namespace OnRailed.GameBridge.Symbols
                 if (!map.Methods.ContainsKey(key))
                 {
                     missing.Add("Method:" + key);
+                }
+            }
+
+            for (int i = 0; i < SymbolKeys.RequiredFields.Length; i++)
+            {
+                string key = SymbolKeys.RequiredFields[i];
+                if (!map.Fields.ContainsKey(key))
+                {
+                    missing.Add("Field:" + key);
                 }
             }
 
@@ -893,6 +1192,311 @@ namespace OnRailed.GameBridge.Symbols
                 if ((ins[i].OpCode == OpCodes.Call || ins[i].OpCode == OpCodes.Callvirt) &&
                     ins[i].Operand is MethodReference mr &&
                     string.Equals(mr.FullName, targetFull, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string FindFirstStructBoolCall(MethodDefinition method)
+        {
+            if (method == null || !method.HasBody) return null;
+            var ins = method.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Call &&
+                    ins[i].Operand is MethodReference mr &&
+                    mr.ReturnType.FullName == "System.Boolean" &&
+                    mr.Parameters.Count == 0 &&
+                    mr.DeclaringType.IsValueType)
+                {
+                    return mr.FullName;
+                }
+            }
+            return null;
+        }
+
+        private static void ResolveSessionLoaderAbortSymbols(
+            SymbolMap map,
+            MethodDefinition loaderUpdate,
+            MethodDefinition loadSaveData,
+            Dictionary<string, TypeDefinition> typeByFullName)
+        {
+            if (loaderUpdate != null && loaderUpdate.HasBody)
+            {
+                var ins = loaderUpdate.Body.Instructions;
+                int anchorIdx = -1;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Ldstr &&
+                        string.Equals(ins[i].Operand as string, "Abort loading due to missing roomInfo", StringComparison.Ordinal))
+                    {
+                        anchorIdx = i;
+                        break;
+                    }
+                }
+
+                if (anchorIdx >= 0)
+                {
+                    FieldReference worldField = null;
+                    FieldReference screenMgrField = null;
+                    MethodDefinition popAllMethod = null;
+                    MethodDefinition mainMenuCtor = null;
+                    MethodDefinition wrapperCtor = null;
+                    MethodDefinition pushMethod = null;
+
+                    int end = Math.Min(ins.Count, anchorIdx + 30);
+                    for (int i = anchorIdx + 1; i < end; i++)
+                    {
+                        if (ins[i].OpCode == OpCodes.Ldfld && ins[i].Operand is FieldReference fr)
+                        {
+                            if (worldField == null &&
+                                i + 1 < end &&
+                                (ins[i + 1].OpCode == OpCodes.Brfalse_S || ins[i + 1].OpCode == OpCodes.Brfalse ||
+                                 (ins[i + 1].OpCode == OpCodes.Callvirt && ins[i + 1].Operand.ToString().IndexOf("::Dispose()", StringComparison.Ordinal) >= 0)))
+                            {
+                                worldField = fr;
+                            }
+                            else if (screenMgrField == null &&
+                                     i + 1 < end &&
+                                     ins[i + 1].OpCode == OpCodes.Callvirt &&
+                                     ins[i + 1].Operand is MethodReference popRef &&
+                                     popRef.Parameters.Count == 0 &&
+                                     popRef.ReturnType.FullName == "System.Void")
+                            {
+                                screenMgrField = fr;
+                                popAllMethod = ResolveMethodDefinition(popRef, typeByFullName);
+                            }
+                        }
+                        else if (ins[i].OpCode == OpCodes.Newobj && ins[i].Operand is MethodReference ctorRef)
+                        {
+                            if (mainMenuCtor == null && ctorRef.Parameters.Count == 0)
+                            {
+                                mainMenuCtor = ResolveMethodDefinition(ctorRef, typeByFullName);
+                            }
+                            else if (mainMenuCtor != null && wrapperCtor == null && ctorRef.Parameters.Count == 2 &&
+                                     ctorRef.Parameters[1].ParameterType.FullName == "System.Boolean")
+                            {
+                                wrapperCtor = ResolveMethodDefinition(ctorRef, typeByFullName);
+                            }
+                        }
+                        else if (wrapperCtor != null && pushMethod == null &&
+                                 ins[i].OpCode == OpCodes.Callvirt &&
+                                 ins[i].Operand is MethodReference pushRef &&
+                                 pushRef.Parameters.Count == 1 &&
+                                 pushRef.ReturnType.FullName == "System.Void")
+                        {
+                            pushMethod = ResolveMethodDefinition(pushRef, typeByFullName);
+                        }
+                    }
+
+                    if (worldField != null) RegisterField(map, SymbolKeys.Fields.SessionLoaderWorld, worldField, isStatic: false);
+                    if (screenMgrField != null) RegisterField(map, SymbolKeys.Fields.SessionLoaderScreenManager, screenMgrField, isStatic: false);
+                    if (popAllMethod != null) RegisterMethod(map, SymbolKeys.Methods.ScreenManagerPopAll, popAllMethod);
+                    if (pushMethod != null) RegisterMethod(map, SymbolKeys.Methods.ScreenManagerPush, pushMethod);
+                    if (mainMenuCtor != null)
+                    {
+                        RegisterType(map, SymbolKeys.Types.MainMenuScreen, mainMenuCtor.DeclaringType);
+                        RegisterMethod(map, SymbolKeys.Methods.MainMenuCtor, mainMenuCtor);
+                    }
+                    if (wrapperCtor != null)
+                    {
+                        RegisterType(map, SymbolKeys.Types.MenuWrapperScreen, wrapperCtor.DeclaringType);
+                        RegisterMethod(map, SymbolKeys.Methods.MenuWrapperCtor, wrapperCtor);
+                    }
+                }
+            }
+
+            if (loadSaveData != null && loadSaveData.HasBody)
+            {
+                MethodDefinition popupCreate = FindCalleeMatching(
+                    loadSaveData,
+                    typeByFullName,
+                    m => m.IsStatic &&
+                         m.Parameters.Count == 4 &&
+                         m.Parameters[0].ParameterType.FullName == "System.String" &&
+                         m.Parameters[1].ParameterType.FullName == "System.String" &&
+                         m.Parameters[2].ParameterType.FullName == "System.Action" &&
+                         m.Parameters[3].ParameterType.FullName == "System.Boolean");
+                if (popupCreate != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.PopupDialogCreate, popupCreate);
+                }
+            }
+        }
+
+        private static void ResolveEntityReplicationBases(
+            SymbolMap map,
+            MethodDefinition registerDefaults,
+            TypeDefinition entityBaseType,
+            TypeDefinition wagonBaseType,
+            TypeDefinition trainType,
+            Dictionary<string, TypeDefinition> typeByFullName)
+        {
+            TypeDefinition repModeEnum = null;
+
+            // 1. WagonBase.Ctor: public/protected .ctor(string, float, float, ReplicationModeEnum)
+            if (wagonBaseType != null)
+            {
+                MethodDefinition wagonCtor = FindMethodPredicate(
+                    wagonBaseType,
+                    m => m.IsConstructor &&
+                         !m.IsStatic &&
+                         (m.IsPublic || m.IsFamily) &&
+                         m.Parameters.Count == 4 &&
+                         m.Parameters[0].ParameterType.FullName == "System.String" &&
+                         m.Parameters[1].ParameterType.FullName == "System.Single" &&
+                         m.Parameters[2].ParameterType.FullName == "System.Single" &&
+                         typeByFullName.TryGetValue(m.Parameters[3].ParameterType.FullName, out TypeDefinition p3) &&
+                         p3.IsEnum);
+                if (wagonCtor != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseCtor, wagonCtor);
+                    repModeEnum = typeByFullName[wagonCtor.Parameters[3].ParameterType.FullName];
+                    RegisterType(map, SymbolKeys.Types.ReplicationModeEnum, repModeEnum);
+                }
+            }
+
+            // 2. LocomotiveBase (p.ps : P.PL) returned by parameterless getter on TrainEntity (m.mF::aM()) with public .ctor()
+            if (trainType != null && wagonBaseType != null)
+            {
+                for (int i = 0; i < trainType.Methods.Count; i++)
+                {
+                    MethodDefinition tm = trainType.Methods[i];
+                    if (!tm.IsStatic && tm.Parameters.Count == 0 &&
+                        typeByFullName.TryGetValue(tm.ReturnType.FullName, out TypeDefinition retTd) &&
+                        retTd.IsPublic && !retTd.IsSealed &&
+                        !string.Equals(retTd.FullName, wagonBaseType.FullName, StringComparison.Ordinal) &&
+                        DerivesFrom(retTd, wagonBaseType.FullName, typeByFullName))
+                    {
+                        MethodDefinition locoCtor = FindMethod(retTd, ".ctor", false, "System.Void");
+                        if (locoCtor != null && (locoCtor.IsPublic || locoCtor.IsFamily))
+                        {
+                            RegisterType(map, SymbolKeys.Types.LocomotiveBase, retTd);
+                            RegisterMethod(map, SymbolKeys.Methods.LocomotiveBaseCtor, locoCtor);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. ItemPropBase (P.Pk) + ColliderShape (L.Ld) + TileBase (n.nq) from EntityCreator.RegisterDefaults (j.jc::A())
+            if (registerDefaults != null && registerDefaults.HasBody && entityBaseType != null)
+            {
+                var directChildCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                var ins = registerDefaults.Body.Instructions;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Ldtoken && ins[i].Operand is TypeReference tr &&
+                        typeByFullName.TryGetValue(tr.FullName, out TypeDefinition regTd) &&
+                        regTd.BaseType != null)
+                    {
+                        string baseFull = regTd.BaseType.FullName;
+                        directChildCounts[baseFull] = directChildCounts.TryGetValue(baseFull, out int c) ? c + 1 : 1;
+                    }
+                }
+
+                TypeDefinition bestItemPropBase = null;
+                MethodDefinition bestItemPropCtor = null;
+                TypeDefinition bestColliderShape = null;
+                MethodDefinition bestColliderCtor = null;
+                int bestItemPropChildren = -1;
+
+                TypeDefinition bestTileBase = null;
+                MethodDefinition bestTileCtor = null;
+                int bestTileChildren = -1;
+
+                foreach (KeyValuePair<string, int> kvp in directChildCounts)
+                {
+                    if (!typeByFullName.TryGetValue(kvp.Key, out TypeDefinition baseTd) ||
+                        !baseTd.IsPublic || baseTd.IsSealed ||
+                        !DerivesFrom(baseTd, entityBaseType.FullName, typeByFullName))
+                    {
+                        continue;
+                    }
+
+                    // ItemPropBase (P.Pk): .ctor(float, float, float, ColliderShape) where ColliderShape is public with public .ctor(float)
+                    MethodDefinition itemCtor = FindMethodPredicate(
+                        baseTd,
+                        m => m.IsConstructor &&
+                             (m.IsPublic || m.IsFamily) &&
+                             !m.IsStatic &&
+                             m.Parameters.Count == 4 &&
+                             m.Parameters[0].ParameterType.FullName == "System.Single" &&
+                             m.Parameters[1].ParameterType.FullName == "System.Single" &&
+                             m.Parameters[2].ParameterType.FullName == "System.Single");
+                    if (itemCtor != null &&
+                        typeByFullName.TryGetValue(itemCtor.Parameters[3].ParameterType.FullName, out TypeDefinition shapeTd) &&
+                        shapeTd.IsPublic)
+                    {
+                        MethodDefinition radiusCtor = FindMethod(shapeTd, ".ctor", false, "System.Void", "System.Single");
+                        if (radiusCtor != null && radiusCtor.IsPublic && kvp.Value > bestItemPropChildren)
+                        {
+                            bestItemPropChildren = kvp.Value;
+                            bestItemPropBase = baseTd;
+                            bestItemPropCtor = itemCtor;
+                            bestColliderShape = shapeTd;
+                            bestColliderCtor = radiusCtor;
+                        }
+                    }
+
+                    // TileBase (n.nq : M.Mc): non-EntityBase direct child base with public/protected .ctor(ReplicationModeEnum)
+                    if (repModeEnum != null &&
+                        baseTd.BaseType != null &&
+                        !string.Equals(baseTd.BaseType.FullName, entityBaseType.FullName, StringComparison.Ordinal))
+                    {
+                        MethodDefinition tileCtor = FindMethod(baseTd, ".ctor", false, "System.Void", repModeEnum.FullName);
+                        if (tileCtor != null && (tileCtor.IsPublic || tileCtor.IsFamily) && kvp.Value > bestTileChildren)
+                        {
+                            bestTileChildren = kvp.Value;
+                            bestTileBase = baseTd;
+                            bestTileCtor = tileCtor;
+                        }
+                    }
+                }
+
+                if (bestItemPropBase != null)
+                {
+                    RegisterType(map, SymbolKeys.Types.ItemPropBase, bestItemPropBase);
+                    RegisterMethod(map, SymbolKeys.Methods.ItemPropBaseCtor, bestItemPropCtor);
+                    RegisterType(map, SymbolKeys.Types.ColliderShape, bestColliderShape);
+                    RegisterMethod(map, SymbolKeys.Methods.ColliderShapeRadiusCtor, bestColliderCtor);
+                }
+
+                if (bestTileBase != null)
+                {
+                    RegisterType(map, SymbolKeys.Types.TileBase, bestTileBase);
+                    RegisterMethod(map, SymbolKeys.Methods.TileBaseCtor, bestTileCtor);
+                }
+            }
+        }
+
+        private static bool CallsAnyMethodOnType(MethodDefinition caller, string declaringTypeFullName)
+        {
+            if (caller == null || !caller.HasBody) return false;
+            var ins = caller.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if ((ins[i].OpCode == OpCodes.Call || ins[i].OpCode == OpCodes.Callvirt) &&
+                    ins[i].Operand is MethodReference mr &&
+                    string.Equals(mr.DeclaringType.FullName, declaringTypeFullName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool InstantiatesType(MethodDefinition caller, string typeFullName)
+        {
+            if (caller == null || !caller.HasBody) return false;
+            var ins = caller.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Newobj &&
+                    ins[i].Operand is MethodReference ctorRef &&
+                    string.Equals(ctorRef.DeclaringType.FullName, typeFullName, StringComparison.Ordinal))
                 {
                     return true;
                 }

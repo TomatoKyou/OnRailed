@@ -5,6 +5,8 @@ using System.Reflection;
 using OnRailed.Api;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
+using OnRailed.Api.Network;
+using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
 using OnRailed.Runtime.Config;
 using OnRailed.Runtime.Loader;
@@ -94,9 +96,12 @@ namespace OnRailed.Runtime
             return session;
         }
 
-        public static void LoadAndInitializeMods(RuntimeSession session)
+        public static void LoadAndInitializeMods(RuntimeSession session, Action<RuntimeSession> onRegistriesFrozen = null)
         {
             if (session == null) throw new ArgumentNullException(nameof(session));
+
+            LoadedMods.Clear();
+            LoadedConfigs.Clear();
 
             IModLogger logger = session.CreateLogger("Runtime");
             string modConfigDir = Path.Combine(session.GameRoot, "mods", "config");
@@ -141,6 +146,8 @@ namespace OnRailed.Runtime
                 IModLogger modLogger = session.CreateLogger("Mod:" + modId);
                 var modConfig = new JsonModConfig(Path.Combine(modConfigDir, modId + ".json"), modLogger);
                 IEventBus scopedEvents = session.EventBus.CreateScopedBus(modId);
+                IModRegistries scopedRegistries = session.Registries.CreateScopedRegistries(modId, mod.Metadata.Environment);
+                INetworkService scopedNetwork = session.Multiplayer.CreateScopedNetworkService(modId);
                 IModServiceRegistry scopedServices = session.ServiceRegistry.CreateScopedRegistry(modId);
                 var context = new ModContextImpl(
                     mod.Metadata,
@@ -148,6 +155,8 @@ namespace OnRailed.Runtime
                     modLogger,
                     modConfig,
                     scopedEvents,
+                    scopedRegistries,
+                    scopedNetwork,
                     scopedServices);
 
                 string fullModDir = Path.GetFullPath(mod.DirectoryPath)
@@ -223,6 +232,8 @@ namespace OnRailed.Runtime
                     }
 
                     session.EventBus.UnsubscribeAllForMod(modId);
+                    session.Registries.UnregisterAllForMod(modId);
+                    session.Multiplayer.UnregisterAllChannelsForMod(modId);
                     session.ServiceRegistry.UnpublishAllForMod(modId);
 
                     failedModIds.Add(modId);
@@ -232,6 +243,7 @@ namespace OnRailed.Runtime
 
                 LoadedMods.AddRange(pendingHandles);
                 LoadedConfigs.Add(modConfig);
+                session.RegisterModConfig(modId, modConfig);
                 initializedMetadata.Add(mod.Metadata);
                 session.SetInitializedMods(initializedMetadata);
 
@@ -245,6 +257,11 @@ namespace OnRailed.Runtime
                 }
             }
 
+            // Freeze all content registries, allocate default IDs (4096..65535), compute GameplaySchemaHash,
+            // and invoke GameBridge dynamic entity generation BEFORE OnPostInitialize (Design Section 5.3).
+            session.FreezeRegistriesAndComputeSchema();
+            onRegistriesFrozen?.Invoke(session);
+
             IReadOnlyList<ModMetadata> loadedList = session.InitializedModMetadata;
             for (int i = 0; i < LoadedMods.Count; i++)
             {
@@ -256,6 +273,8 @@ namespace OnRailed.Runtime
                         handle.Logger,
                         loadedList,
                         session.EventBus.CreateScopedBus(handle.Metadata.Id),
+                        session.Registries.CreateScopedRegistries(handle.Metadata.Id, handle.Metadata.Environment),
+                        session.Multiplayer.CreateScopedNetworkService(handle.Metadata.Id),
                         session.ServiceRegistry.CreateScopedRegistry(handle.Metadata.Id)));
                 }
                 catch (Exception ex)
@@ -326,6 +345,7 @@ namespace OnRailed.Runtime
                 }
             }
 
+            _activeSession?.Multiplayer.ClearAllChannels();
             _activeSession?.EventBus.Clear();
             _activeSession?.ServiceRegistry.Clear();
             _activeLogManager?.FlushAndClose();
@@ -354,6 +374,8 @@ namespace OnRailed.Runtime
             public IModLogger Logger { get; }
             public IModConfig Config { get; }
             public IEventBus Events { get; }
+            public IModRegistries Registries { get; }
+            public INetworkService Network { get; }
             public IModServiceRegistry Services { get; }
 
             public ModContextImpl(
@@ -362,6 +384,8 @@ namespace OnRailed.Runtime
                 IModLogger logger,
                 IModConfig config,
                 IEventBus events,
+                IModRegistries registries,
+                INetworkService network,
                 IModServiceRegistry services)
             {
                 Metadata = metadata;
@@ -369,6 +393,8 @@ namespace OnRailed.Runtime
                 Logger = logger;
                 Config = config;
                 Events = events;
+                Registries = registries;
+                Network = network;
                 Services = services;
             }
         }
@@ -379,6 +405,8 @@ namespace OnRailed.Runtime
             public IModLogger Logger { get; }
             public IReadOnlyList<ModMetadata> LoadedMods { get; }
             public IEventBus Events { get; }
+            public IModRegistries Registries { get; }
+            public INetworkService Network { get; }
             public IModServiceRegistry Services { get; }
 
             public ModPostContextImpl(
@@ -386,12 +414,16 @@ namespace OnRailed.Runtime
                 IModLogger logger,
                 IReadOnlyList<ModMetadata> loadedMods,
                 IEventBus events,
+                IModRegistries registries,
+                INetworkService network,
                 IModServiceRegistry services)
             {
                 ModId = modId;
                 Logger = logger;
                 LoadedMods = loadedMods;
                 Events = events;
+                Registries = registries;
+                Network = network;
                 Services = services;
             }
         }

@@ -17,6 +17,8 @@ namespace OnRailed.GameBridge.Symbols
             public const string PhotonBridge = "PhotonBridge";
             public const string PhotonRoomInfo = "PhotonRoomInfo";
             public const string PhotonTransport = "PhotonTransport";
+            public const string PhotonRoomPeer = "PhotonRoomPeer";
+            public const string NetworkTransportInterface = "NetworkTransportInterface";
             public const string SettingsStore = "SettingsStore";
             public const string CrossplayToggleClosure = "CrossplayToggleClosure";
             public const string AssetManager = "AssetManager";
@@ -24,8 +26,16 @@ namespace OnRailed.GameBridge.Symbols
             public const string EntityCreator = "EntityCreator";
             public const string SaveManager = "SaveManager";
             public const string SessionLoader = "SessionLoader";
+            public const string MainMenuScreen = "MainMenuScreen";
+            public const string MenuWrapperScreen = "MenuWrapperScreen";
             public const string DebugMenu = "DebugMenu";
+            public const string EntityBase = "EntityBase";
+            public const string ReplicationModeEnum = "ReplicationModeEnum";
             public const string WagonBase = "WagonBase";
+            public const string LocomotiveBase = "LocomotiveBase";
+            public const string ItemPropBase = "ItemPropBase";
+            public const string ColliderShape = "ColliderShape";
+            public const string TileBase = "TileBase";
             public const string WagonTypeEnum = "WagonTypeEnum";
             public const string TrainEntity = "TrainEntity";
             public const string TrainSystem = "TrainSystem";
@@ -42,6 +52,7 @@ namespace OnRailed.GameBridge.Symbols
             public const string GameInitialize = "Game.Initialize";
             public const string GameLoadContent = "Game.LoadContent";
             public const string GameUpdate = "Game.Update";
+            public const string GameGetTransport = "Game.GetTransport";
             public const string VersionGetDisplay = "VersionInfo.GetDisplayVersion";
             public const string VersionGetPhotonApp = "VersionInfo.GetPhotonAppVersion";
 
@@ -54,6 +65,8 @@ namespace OnRailed.GameBridge.Symbols
             public const string StorageUploadReplayRaw = "StorageService.UploadReplayRaw";
             public const string StorageUploadPendingQueue = "StorageService.UploadPendingQueue";
             public const string StorageFileExists = "StorageService.FileExists";
+            public const string StorageWriteBytes = "StorageService.WriteBytes";
+            public const string StorageDeleteFile = "StorageService.DeleteFile";
             public const string ReplayRetryPending = "ReplayRetryUploader.RetryPending";
 
             public const string PhotonInit = "PhotonBridge.Init";
@@ -62,6 +75,14 @@ namespace OnRailed.GameBridge.Symbols
             public const string PhotonJoinRandomRoom = "PhotonBridge.JoinRandomRoom";
             public const string PhotonSetRoomSettings = "PhotonBridge.SetRoomSettings";
             public const string PhotonGetRoomName = "PhotonRoomInfo.GetRoomName";
+
+            public const string PhotonOnEventCallback = "PhotonTransport.OnEventCallback";
+            public const string PhotonSendToPeer = "PhotonTransport.SendToPeer";
+            public const string PhotonSendBroadcast = "PhotonTransport.SendBroadcast";
+            public const string PhotonDisconnect = "PhotonTransport.Disconnect";
+            public const string PhotonIsHost = "PhotonTransport.IsHost";
+            public const string PhotonGetLocalPeerId = "PhotonTransport.GetLocalPeerId";
+            public const string PhotonGetRoomPeers = "PhotonTransport.GetRoomPeers";
 
             public const string SettingsGetBool2 = "SettingsStore.GetBool2";
             public const string SettingsGetBool3 = "SettingsStore.GetBool3";
@@ -76,12 +97,40 @@ namespace OnRailed.GameBridge.Symbols
             public const string BiomeSelectQuick = "BiomeSelector.SelectQuick";
             public const string BiomeSelectVersus = "BiomeSelector.SelectVersus";
             public const string MapChunkCtor = "MapChunk.Ctor";
+
             public const string EntityCreatorRegisterDefaults = "EntityCreator.RegisterDefaults";
+            public const string EntityCreatorRegister = "EntityCreator.Register";
+            public const string WagonBaseCtor = "WagonBase.Ctor";
+            public const string LocomotiveBaseCtor = "LocomotiveBase.Ctor";
+            public const string ItemPropBaseCtor = "ItemPropBase.Ctor";
+            public const string ColliderShapeRadiusCtor = "ColliderShape.RadiusCtor";
+            public const string TileBaseCtor = "TileBase.Ctor";
+
+            public const string SaveWriteEncrypted = "SaveManager.WriteEncryptedSave";
+            public const string SaveOpenStream = "SaveManager.OpenEncryptedStream";
+            public const string SessionLoaderCtor = "SessionLoader.Ctor";
+            public const string SessionLoaderUpdate = "SessionLoader.Update";
+            public const string SessionLoaderBuildWorld = "SessionLoader.BuildWorld";
+            public const string SessionLoaderLoadSave = "SessionLoader.LoadSaveData";
+
+            public const string ScreenManagerPopAll = "ScreenManager.PopAll";
+            public const string ScreenManagerPush = "ScreenManager.Push";
+            public const string MainMenuCtor = "MainMenuScreen.Ctor";
+            public const string MenuWrapperCtor = "MenuWrapperScreen.Ctor";
+            public const string PopupDialogCreate = "PopupDialog.Create";
         }
 
         public static class Fields
         {
             public const string BiomeForceOverride = "BiomeSelector.ForceOverride";
+            public const string SessionLoaderSaveTuple = "SessionLoader.SaveTuple";
+            public const string SessionLoaderWorld = "SessionLoader.World";
+            public const string SessionLoaderScreenManager = "SessionLoader.ScreenManager";
+            public const string PhotonRoomPeerId = "PhotonRoomPeer.PeerId";
+            public const string PhotonRoomPeerIsHost = "PhotonRoomPeer.IsHost";
+            public const string EntityCreatorIdToType = "EntityCreator.IdToType";
+            public const string EntityCreatorTypeToId = "EntityCreator.TypeToId";
+            public const string EntityCreatorTypeToFactory = "EntityCreator.TypeToFactory";
         }
 
         public static readonly string[] RequiredTypes =
@@ -98,11 +147,23 @@ namespace OnRailed.GameBridge.Symbols
             Types.ReplayRetryUploader,
             Types.PhotonBridge,
             Types.PhotonRoomInfo,
+            Types.PhotonTransport,
+            Types.PhotonRoomPeer,
             Types.SettingsStore,
             Types.CrossplayToggleClosure,
             Types.AssetManager,
             Types.EntityCreator,
+            Types.SaveManager,
+            Types.SessionLoader,
+            Types.MainMenuScreen,
+            Types.MenuWrapperScreen,
+            Types.EntityBase,
+            Types.ReplicationModeEnum,
             Types.WagonBase,
+            Types.LocomotiveBase,
+            Types.ItemPropBase,
+            Types.ColliderShape,
+            Types.TileBase,
             Types.TrainEntity,
             Types.StatisticsDispatcher,
             Types.BiomeEnum,
@@ -117,6 +178,7 @@ namespace OnRailed.GameBridge.Symbols
             Methods.GameInitialize,
             Methods.GameLoadContent,
             Methods.GameUpdate,
+            Methods.GameGetTransport,
             Methods.VersionGetDisplay,
             Methods.VersionGetPhotonApp,
             Methods.CrashLaunchDumper,
@@ -127,12 +189,21 @@ namespace OnRailed.GameBridge.Symbols
             Methods.StorageUploadReplayRaw,
             Methods.StorageUploadPendingQueue,
             Methods.StorageFileExists,
+            Methods.StorageWriteBytes,
+            Methods.StorageDeleteFile,
             Methods.ReplayRetryPending,
             Methods.PhotonInit,
             Methods.PhotonJoinOrCreateRoom,
             Methods.PhotonJoinRoom,
             Methods.PhotonSetRoomSettings,
             Methods.PhotonGetRoomName,
+            Methods.PhotonOnEventCallback,
+            Methods.PhotonSendToPeer,
+            Methods.PhotonSendBroadcast,
+            Methods.PhotonDisconnect,
+            Methods.PhotonIsHost,
+            Methods.PhotonGetLocalPeerId,
+            Methods.PhotonGetRoomPeers,
             Methods.SettingsGetBool2,
             Methods.SettingsGetBool3,
             Methods.CrossplayToggleExecute,
@@ -143,7 +214,35 @@ namespace OnRailed.GameBridge.Symbols
             Methods.ShopGenerate,
             Methods.BiomeSelectEndless,
             Methods.MapChunkCtor,
-            Methods.EntityCreatorRegisterDefaults
+            Methods.EntityCreatorRegisterDefaults,
+            Methods.EntityCreatorRegister,
+            Methods.WagonBaseCtor,
+            Methods.LocomotiveBaseCtor,
+            Methods.ItemPropBaseCtor,
+            Methods.ColliderShapeRadiusCtor,
+            Methods.TileBaseCtor,
+            Methods.SaveWriteEncrypted,
+            Methods.SaveOpenStream,
+            Methods.SessionLoaderCtor,
+            Methods.SessionLoaderUpdate,
+            Methods.SessionLoaderBuildWorld,
+            Methods.SessionLoaderLoadSave,
+            Methods.ScreenManagerPopAll,
+            Methods.ScreenManagerPush,
+            Methods.MainMenuCtor,
+            Methods.MenuWrapperCtor
+        };
+
+        public static readonly string[] RequiredFields =
+        {
+            Fields.SessionLoaderSaveTuple,
+            Fields.SessionLoaderWorld,
+            Fields.SessionLoaderScreenManager,
+            Fields.PhotonRoomPeerId,
+            Fields.PhotonRoomPeerIsHost,
+            Fields.EntityCreatorIdToType,
+            Fields.EntityCreatorTypeToId,
+            Fields.EntityCreatorTypeToFactory
         };
     }
 }

@@ -4,6 +4,7 @@ using System.Reflection;
 using HarmonyLib;
 using Microsoft.Xna.Framework.Storage;
 using OnRailed.Api;
+using OnRailed.Runtime;
 
 namespace OnRailed.GameBridge.Isolation
 {
@@ -12,6 +13,14 @@ namespace OnRailed.GameBridge.Isolation
         private static readonly string ModdedContainerName = Path.Combine("GameState", "Modded");
         private static IModLogger _logger;
         private static bool _loggedOnce;
+
+        internal static string ResolveActiveAllPlayersDirectory(RuntimeSession session)
+        {
+            string storageRoot = ResolveStorageRoot();
+            return session != null && session.ShouldIsolateSaves
+                ? Path.Combine(storageRoot, "GameState", "Modded", "AllPlayers")
+                : Path.Combine(storageRoot, "GameState", "AllPlayers");
+        }
 
         internal static int Install(Harmony harmony, IModLogger logger)
         {
@@ -54,20 +63,25 @@ namespace OnRailed.GameBridge.Isolation
             }
         }
 
+        private static string ResolveStorageRoot()
+        {
+            FieldInfo rootField = typeof(StorageDevice).GetField("storageRoot", BindingFlags.Static | BindingFlags.NonPublic);
+            string storageRoot = rootField != null ? rootField.GetValue(null) as string : null;
+            if (string.IsNullOrEmpty(storageRoot))
+            {
+                storageRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Daedalic Entertainment GmbH",
+                    "Unrailed");
+            }
+            return storageRoot;
+        }
+
         private static void EnsureVanillaAllPlayersExists()
         {
             try
             {
-                FieldInfo rootField = typeof(StorageDevice).GetField("storageRoot", BindingFlags.Static | BindingFlags.NonPublic);
-                string storageRoot = rootField != null ? rootField.GetValue(null) as string : null;
-                if (string.IsNullOrEmpty(storageRoot))
-                {
-                    storageRoot = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "Daedalic Entertainment GmbH",
-                        "Unrailed");
-                }
-
+                string storageRoot = ResolveStorageRoot();
                 string vanillaAllPlayers = Path.Combine(storageRoot, "GameState", "AllPlayers");
                 if (!Directory.Exists(vanillaAllPlayers))
                 {

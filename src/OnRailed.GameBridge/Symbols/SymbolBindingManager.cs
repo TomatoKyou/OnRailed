@@ -244,7 +244,41 @@ namespace OnRailed.GameBridge.Symbols
                 }
             }
 
+            for (int i = 0; i < SymbolKeys.RequiredFields.Length; i++)
+            {
+                string key = SymbolKeys.RequiredFields[i];
+                if (!map.Fields.TryGetValue(key, out FieldSymbol fsym) || ResolveFieldSymbol(fsym, unrailedPc) == null)
+                {
+                    return false;
+                }
+            }
+
             return true;
+        }
+
+        private static FieldInfo ResolveFieldSymbol(FieldSymbol sym, Assembly unrailedPc)
+        {
+            if (sym == null || string.IsNullOrEmpty(sym.DeclaringType) || string.IsNullOrEmpty(sym.Name))
+            {
+                return null;
+            }
+
+            Type declaring = ResolveClrType(sym.DeclaringType, unrailedPc);
+            if (declaring == null) return null;
+
+            BindingFlags flags = (sym.IsStatic ? BindingFlags.Static : BindingFlags.Instance) |
+                                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            FieldInfo[] fields = declaring.GetFields(flags);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                FieldInfo f = fields[i];
+                if (string.Equals(f.Name, sym.Name, StringComparison.Ordinal) &&
+                    string.Equals(FormatRuntimeType(f.FieldType), sym.FieldType, StringComparison.Ordinal))
+                {
+                    return f;
+                }
+            }
+            return null;
         }
 
         private static MethodBase ResolveMethodSymbol(MethodSymbol sym, Assembly unrailedPc)

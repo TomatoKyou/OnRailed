@@ -6,12 +6,18 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OnRailed.Api;
 using OnRailed.Api.Config;
+using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
 using OnRailed.Runtime.Config;
 using OnRailed.Runtime.Events;
+using OnRailed.Runtime.Hashing;
 using OnRailed.Runtime.Loader;
 using OnRailed.Runtime.Manifest;
+using OnRailed.Runtime.Network;
+using OnRailed.Runtime.Persistence;
+using OnRailed.Runtime.Registries;
 using OnRailed.Runtime.Services;
 using OnRailed.Runtime.Symbols;
 using OnRailed.Runtime.Versioning;
@@ -42,6 +48,11 @@ namespace OnRailed.Runtime.Tests
             Run("ModEventBus per-mod exception isolation & circuit breaker", TestEventBusCircuitBreaker);
             Run("ModServiceRegistry publish, lookup, duplicate rejection & rollback", TestServiceRegistry);
             Run("SymbolMap atomic save & load round-trip", TestSymbolMapRoundTrip);
+            Run("XxHash64 official specification test vectors", TestXxHash64Vectors);
+            Run("ModRegistries namespace guard, client prohibition, freeze & rollback", TestModRegistries);
+            Run("GameplaySchemaHasher data normalization & presentation asset exclusion", TestGameplaySchemaHasher);
+            Run("SaveSidecarMetadata round-trip, ID rebinding & maxSavedUshort+1 allocation", TestSaveSidecarAndIdRebinding);
+            Run("JsonModConfig HostEnforced remote override without disk pollution", TestHostEnforcedConfigOverlay);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -568,6 +579,346 @@ namespace OnRailed.Runtime.Tests
                 Assert(loaded.Types["Game"] == "I.In", "Type mapping mismatch.");
                 Assert(loaded.Methods["Game.LoadContent"].Name == "LoadContent", "Method mapping mismatch.");
                 Assert(loaded.Wagons["box"] == "p.pQ", "Wagon mapping mismatch.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestXxHash64Vectors()
+        {
+            // Official Yann Collet xxHash64 reference vectors
+            Assert(XxHash64.Compute(new byte[0], 0UL) == 0xEF46DB3751D8E999UL, "XXH64 empty seed=0 mismatch.");
+            Assert(XxHash64.Compute(new byte[0], 2654435761UL) == 0xAC75FDA2929B17EFUL, "XXH64 empty prime seed mismatch.");
+
+            var sanity = new byte[101];
+            uint prime = 2654435761U;
+            uint byteGen = prime;
+            for (int i = 0; i < sanity.Length; i++)
+            {
+                sanity[i] = (byte)(byteGen >> 24);
+                unchecked { byteGen *= byteGen; }
+            }
+
+            Assert(XxHash64.Compute(new[] { sanity[0] }, 0UL) == 0x4FCE394CC88952D8UL, "XXH64 1-byte seed=0 mismatch.");
+            Assert(XxHash64.Compute(sanity.Take(14).ToArray(), 0UL) == 0xCFFA8DB881BC3A3DUL, "XXH64 14-byte seed=0 mismatch.");
+            Assert(XxHash64.Compute(sanity, 0UL) == 0x0EAB543384F878ADUL, "XXH64 101-byte seed=0 mismatch.");
+
+            // Streaming chunked equivalence
+            var streaming = new XxHash64(0UL);
+            streaming.Update(sanity, 0, 7);
+            streaming.Update(sanity, 7, 35);
+            streaming.Update(sanity, 42, 59);
+            Assert(streaming.Digest() == 0x0EAB543384F878ADUL, "XXH64 streaming chunked digest mismatch.");
+        }
+
+        private static void TestModRegistries()
+        {
+            var container = new ModRegistryContainer();
+            IModRegistries bothMod = container.CreateScopedRegistries("industrial_rails", ModEnvironment.Both);
+            IModRegistries clientMod = container.CreateScopedRegistries("jp_translation", ModEnvironment.Client);
+
+            var wagonDef = new WagonDefinition.Builder(new ResourceId("industrial_rails", "models/laser_miner"))
+                .WithFootprint(1.8f, 0.95f)
+                .WithMaxLevel(4)
+                .WithSyncedProperty<int>("heat")
+                .WithSyncedProperty<float>("charge")
+                .Build();
+
+            bothMod.Wagons.Register(new ResourceId("industrial_rails", "laser_miner"), wagonDef);
+            Assert(bothMod.Wagons.Count == 1, "Wagon count should be 1.");
+
+            // Foreign namespace spoofing must throw
+            bool foreignThrew = false;
+            try { bothMod.Wagons.Register(new ResourceId("other_mod", "hack"), wagonDef); }
+            catch (InvalidOperationException) { foreignThrew = true; }
+            Assert(foreignThrew, "Registering under foreign namespace must throw.");
+
+            // Reserved namespace must throw
+            bool reservedThrew = false;
+            try
+            {
+                IModRegistries fakeCore = container.CreateScopedRegistries("unrailed", ModEnvironment.Both);
+                fakeCore.Wagons.Register(new ResourceId("unrailed", "box"), wagonDef);
+            }
+            catch (InvalidOperationException) { reservedThrew = true; }
+            Assert(reservedThrew, "Registering under reserved 'unrailed' namespace must throw.");
+
+            // Client-only mod prohibited from gameplay registries, allowed in UiScreens
+            bool clientGameplayThrew = false;
+            try
+            {
+                var clientItem = new ItemDefinition.Builder(new ResourceId("jp_translation", "icon")).Build();
+                clientMod.Items.Register(new ResourceId("jp_translation", "bad_item"), clientItem);
+            }
+            catch (InvalidOperationException) { clientGameplayThrew = true; }
+            Assert(clientGameplayThrew, "Client mod registering gameplay content must throw.");
+
+            clientMod.UiScreens.Register(new ResourceId("jp_translation", "font_cfg"), new UiScreenDefinition("ui/font_cfg.ui.json"));
+            Assert(clientMod.UiScreens.Count == 1, "Client mod UiScreen registration should succeed.");
+
+            // Host-only mod prohibited from gameplay registries (Design Section 8)
+            IModRegistries hostMod = container.CreateScopedRegistries("host_rules", ModEnvironment.Host);
+            bool hostGameplayThrew = false;
+            try
+            {
+                hostMod.Biomes.Register(new ResourceId("host_rules", "custom_biome"), new BiomeDefinition("biome.host"));
+            }
+            catch (InvalidOperationException) { hostGameplayThrew = true; }
+            Assert(hostGameplayThrew, "Host-only mod registering gameplay content must throw.");
+
+            // Cross-registry ResourceId collision across replicable entity registries must throw during Register
+            bool crossRegThrew = false;
+            try
+            {
+                bothMod.Items.Register(
+                    new ResourceId("industrial_rails", "laser_miner"),
+                    new ItemDefinition.Builder(new ResourceId("industrial_rails", "m_dup")).Build());
+            }
+            catch (InvalidOperationException) { crossRegThrew = true; }
+            Assert(crossRegThrew, "Cross-registry ResourceId collision across Wagons/Items must throw during Register.");
+
+            // Rollback before freeze
+            IModRegistries failedMod = container.CreateScopedRegistries("broken_mod", ModEnvironment.Both);
+            failedMod.Biomes.Register(new ResourceId("broken_mod", "lava"), new BiomeDefinition("biome.lava"));
+            Assert(container.Biomes.Count == 1, "Biome should be registered prior to rollback.");
+            container.UnregisterAllForMod("broken_mod");
+            Assert(container.Biomes.Count == 0, "UnregisterAllForMod should clean up failed mod entries.");
+
+            // Freeze immutability
+            container.Freeze();
+            Assert(container.IsFrozen, "Container should report IsFrozen.");
+
+            bool postFreezeThrew = false;
+            try { bothMod.Biomes.Register(new ResourceId("industrial_rails", "late_biome"), new BiomeDefinition("biome.late")); }
+            catch (InvalidOperationException) { postFreezeThrew = true; }
+            Assert(postFreezeThrew, "Registering after Freeze() must throw.");
+        }
+
+        private static void TestGameplaySchemaHasher()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_schema_" + Guid.NewGuid().ToString("N"));
+            string hostModDir = Path.Combine(tempDir, "host_peer", "industrial_rails");
+            string clientModDir = Path.Combine(tempDir, "client_peer", "industrial_rails");
+            string extraClientOnlyDir = Path.Combine(tempDir, "client_peer", "ui_polish");
+
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(hostModDir, "assets", "data"));
+                Directory.CreateDirectory(Path.Combine(hostModDir, "assets", "lang"));
+                Directory.CreateDirectory(Path.Combine(clientModDir, "assets", "data"));
+                Directory.CreateDirectory(Path.Combine(clientModDir, "assets", "lang"));
+                Directory.CreateDirectory(Path.Combine(clientModDir, "assets", "textures"));
+                Directory.CreateDirectory(Path.Combine(extraClientOnlyDir, "assets", "data"));
+
+                // Host writes LF without BOM; Client writes UTF-8 BOM + CRLF + junk files + modified lang/ja.json + extra client-only mod
+                File.WriteAllBytes(
+                    Path.Combine(hostModDir, "assets", "data", "recipes.json"),
+                    System.Text.Encoding.UTF8.GetBytes("{\n  \"cost\": 3\n}\n"));
+                File.WriteAllText(Path.Combine(hostModDir, "assets", "lang", "ja.json"), "{ \"title\": \"Host Translation\" }");
+
+                byte[] bom = { 0xEF, 0xBB, 0xBF };
+                byte[] crlfBody = System.Text.Encoding.UTF8.GetBytes("{\r\n  \"cost\": 3\r\n}\r\n");
+                File.WriteAllBytes(
+                    Path.Combine(clientModDir, "assets", "data", "recipes.json"),
+                    bom.Concat(crlfBody).ToArray());
+                File.WriteAllText(Path.Combine(clientModDir, "assets", "data", ".DS_Store"), "junk");
+                File.WriteAllText(Path.Combine(clientModDir, "assets", "data", "Thumbs.db"), "junk");
+                File.WriteAllText(Path.Combine(clientModDir, "assets", "data", "recipes.json.bak"), "junk");
+                File.WriteAllText(Path.Combine(clientModDir, "assets", "lang", "ja.json"), "{ \"title\": \"Personal JP Localization Fix!\" }");
+                File.WriteAllBytes(Path.Combine(clientModDir, "assets", "textures", "custom.png"), new byte[] { 1, 2, 3, 4 });
+                File.WriteAllText(Path.Combine(extraClientOnlyDir, "assets", "data", "ignored.json"), "{ \"x\": 1 }");
+
+                ModRegistryContainer BuildFrozenRegs(bool swapSyncedOrder = false)
+                {
+                    var c = new ModRegistryContainer();
+                    IModRegistries r = c.CreateScopedRegistries("industrial_rails", ModEnvironment.Both);
+                    var wb = new WagonDefinition.Builder(new ResourceId("industrial_rails", "miner")).WithFootprint(1.6f, 0.9f);
+                    if (!swapSyncedOrder)
+                    {
+                        wb.WithSyncedProperty<int>("a").WithSyncedProperty<float>("b");
+                    }
+                    else
+                    {
+                        wb.WithSyncedProperty<float>("b").WithSyncedProperty<int>("a");
+                    }
+                    r.Wagons.Register(new ResourceId("industrial_rails", "miner"), wb.Build());
+                    c.Freeze();
+                    return c;
+                }
+
+                DiscoveredMod MakeMod(string id, string dir, ModEnvironment env)
+                {
+                    string envStr = env == ModEnvironment.Client ? "client" : "both";
+                    var manifest = new ModManifest
+                    {
+                        SchemaVersion = 1,
+                        Id = id,
+                        Version = "1.2.0",
+                        Name = id,
+                        Environment = envStr
+                    };
+                    return new DiscoveredMod(
+                        dir,
+                        Path.Combine(dir, "onrailed.mod.json"),
+                        manifest,
+                        SemVersion.Parse("1.2.0"),
+                        env);
+                }
+
+                string hostHash = GameplaySchemaHasher.ComputeHex(
+                    BuildFrozenRegs(),
+                    new[] { MakeMod("industrial_rails", hostModDir, ModEnvironment.Both) });
+
+                string clientHash = GameplaySchemaHasher.ComputeHex(
+                    BuildFrozenRegs(),
+                    new[]
+                    {
+                        MakeMod("industrial_rails", clientModDir, ModEnvironment.Both),
+                        MakeMod("ui_polish", extraClientOnlyDir, ModEnvironment.Client)
+                    });
+
+                Assert(hostHash == clientHash,
+                    "BOM/CRLF normalization, lang/textures changes, junk files, and client-only mods must produce identical GameplaySchemaHash (" +
+                    hostHash + " vs " + clientHash + ").");
+
+                // Changing synced property declaration order MUST alter GameplaySchemaHash
+                string reorderedHash = GameplaySchemaHasher.ComputeHex(
+                    BuildFrozenRegs(swapSyncedOrder: true),
+                    new[] { MakeMod("industrial_rails", hostModDir, ModEnvironment.Both) });
+                Assert(hostHash != reorderedHash, "Reordering DefineSynced properties must alter GameplaySchemaHash.");
+
+                // Modifying assets/data/recipes.json MUST alter GameplaySchemaHash
+                File.WriteAllText(Path.Combine(clientModDir, "assets", "data", "recipes.json"), "{\n  \"cost\": 99\n}\n");
+                string tamperedDataHash = GameplaySchemaHasher.ComputeHex(
+                    BuildFrozenRegs(),
+                    new[] { MakeMod("industrial_rails", clientModDir, ModEnvironment.Both) });
+                Assert(hostHash != tamperedDataHash, "Changing assets/data/*.json must alter GameplaySchemaHash.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestSaveSidecarAndIdRebinding()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_sidecar_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string sidecarPath = SaveSidecarMetadata.GetSidecarPath(Path.Combine(tempDir, "SLOT1.sav"));
+
+            try
+            {
+                // Initial session had industrial_rails with non-default IDs (e.g. 4105)
+                var savedSidecar = new SaveSidecarMetadata
+                {
+                    OnRailedVersion = "0.1.0",
+                    GameBuildId = "13338815"
+                };
+                savedSidecar.Mods.Add(new SaveSidecarModEntry { Id = "industrial_rails", Version = "1.0.0" });
+                savedSidecar.EntityTypeMap["4105"] = "industrial_rails:laser_wagon";
+                savedSidecar.BiomeIdMap["108"] = "industrial_rails:volcanic_ridge";
+                savedSidecar.SaveAtomic(sidecarPath);
+
+                SaveSidecarMetadata reloaded = SaveSidecarMetadata.Load(sidecarPath);
+                Assert(reloaded != null && reloaded.EntityTypeMap["4105"] == "industrial_rails:laser_wagon", "Sidecar reload failed.");
+
+                // Now user adds a SECOND mod 'alpha_mod' (which sorts alphabetically BEFORE 'industrial_rails'!).
+                // Saved 'industrial_rails:laser_wagon' MUST retain 4105, and new 'alpha_mod:drill_wagon' MUST get maxSavedUshort + 1 = 4106!
+                var regs = new ModRegistryContainer();
+                var alpha = regs.CreateScopedRegistries("alpha_mod", ModEnvironment.Both);
+                var ind = regs.CreateScopedRegistries("industrial_rails", ModEnvironment.Both);
+
+                alpha.Wagons.Register(
+                    new ResourceId("alpha_mod", "drill_wagon"),
+                    new WagonDefinition.Builder(new ResourceId("alpha_mod", "m1")).Build());
+                alpha.Biomes.Register(
+                    new ResourceId("alpha_mod", "crystal_cave"),
+                    new BiomeDefinition("biome.crystal"));
+
+                ind.Wagons.Register(
+                    new ResourceId("industrial_rails", "laser_wagon"),
+                    new WagonDefinition.Builder(new ResourceId("industrial_rails", "m2")).Build());
+                ind.Biomes.Register(
+                    new ResourceId("industrial_rails", "volcanic_ridge"),
+                    new BiomeDefinition("biome.volcanic"));
+
+                regs.Freeze();
+
+                var mapping = new SessionIdMapping();
+                mapping.InitializeDefaults(regs);
+
+                var activeMods = new List<ModMetadata>
+                {
+                    new ModMetadata("alpha_mod", "1.0.0", "Alpha", "", new string[0], "MIT", ModEnvironment.Both),
+                    new ModMetadata("industrial_rails", "1.1.0", "Ind", "", new string[0], "MIT", ModEnvironment.Both)
+                };
+
+                bool ok = mapping.ApplySaveSidecar(reloaded, activeMods, out string err, out List<string> missing);
+                Assert(ok, "ApplySaveSidecar failed: " + err);
+                Assert(mapping.TryGetEntityNetId(new ResourceId("industrial_rails", "laser_wagon"), out ushort laserId) && laserId == 4105,
+                    "Saved entity ID must remain 4105, got " + laserId);
+                Assert(mapping.TryGetEntityNetId(new ResourceId("alpha_mod", "drill_wagon"), out ushort drillId) && drillId == 4106,
+                    "Newly added mod entity must receive maxSavedUshort+1 (4106), got " + drillId);
+                Assert(mapping.TryGetBiomeId(new ResourceId("industrial_rails", "volcanic_ridge"), out int volcId) && volcId == 108,
+                    "Saved biome ID must remain 108, got " + volcId);
+                Assert(mapping.TryGetBiomeId(new ResourceId("alpha_mod", "crystal_cave"), out int crysId) && crysId == 109,
+                    "Newly added biome must receive maxSavedBiome+1 (109), got " + crysId);
+
+                // Missing required mod must fail cleanly and report missing mod ID
+                var onlyAlpha = new List<ModMetadata> { activeMods[0] };
+                bool missingOk = mapping.ApplySaveSidecar(reloaded, onlyAlpha, out string missingErr, out List<string> missingList);
+                Assert(!missingOk && missingList.Count == 1 && missingList[0].StartsWith("industrial_rails@"),
+                    "Missing mod detection failed: " + missingErr);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestHostEnforcedConfigOverlay()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_hostcfg_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string cfgPath = Path.Combine(tempDir, "mod.json");
+
+            try
+            {
+                var cfg = new JsonModConfig(cfgPath);
+                IConfigEntry<double> speed = cfg.Bind("Balance", "Speed", 1.0, "Host speed", SyncPolicy.HostEnforced);
+                IConfigEntry<string> hudColor = cfg.Bind("UI", "Color", "Blue", "Local HUD", SyncPolicy.LocalOnly);
+                cfg.Save();
+                Assert(!cfg.IsDirty, "Config should be clean after initial Save.");
+
+                var overrides = new Dictionary<string, string>
+                {
+                    ["Balance\0Speed"] = "2.75",
+                    ["UI\0Color"] = "\"Red\"", // Malicious attempt to override LocalOnly setting!
+                    ["Balance\0LazyRate"] = "9.5", // Pending override before Bind()
+                    ["Balance\0DepthBomb"] = new string('[', 200) + new string(']', 200) // Deep nesting DoS attempt
+                };
+
+                cfg.ApplyRemoteHostOverrides(overrides);
+                Assert(Math.Abs(speed.Value - 2.75) < 1e-9, "HostEnforced override did not take effect.");
+                Assert(hudColor.Value == "Blue", "LocalOnly setting must NEVER be overridden by remote Host!");
+                Assert(!cfg.IsDirty, "Remote HostEnforced override must not mark local config dirty.");
+
+                // Lazy Bind() must pick up cached HostEnforced override, and DepthBomb must not crash!
+                IConfigEntry<double> lazyRate = cfg.Bind("Balance", "LazyRate", 1.0, "", SyncPolicy.HostEnforced);
+                IConfigEntry<object> depthBomb = cfg.Bind<object>("Balance", "DepthBomb", null, "", SyncPolicy.HostEnforced);
+                Assert(Math.Abs(lazyRate.Value - 9.5) < 1e-9, "Lazy Bind() did not receive pending HostEnforced override.");
+                Assert(depthBomb.Value == null, "Deeply nested JSON bomb must be rejected safely.");
+
+                // Saving while connected must write local value (1.0), NOT host value (2.75)!
+                cfg.Save();
+                var verifyDisk = new JsonModConfig(cfgPath);
+                IConfigEntry<double> diskSpeed = verifyDisk.Bind("Balance", "Speed", 1.0, "", SyncPolicy.HostEnforced);
+                Assert(Math.Abs(diskSpeed.Value - 1.0) < 1e-9, "Disk config was polluted by remote HostEnforced override!");
+
+                cfg.ClearRemoteHostOverrides();
+                Assert(Math.Abs(speed.Value - 1.0) < 1e-9, "ClearRemoteHostOverrides did not restore local value.");
             }
             finally
             {

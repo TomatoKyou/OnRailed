@@ -1,6 +1,8 @@
 using System.Collections.Generic;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
+using OnRailed.Api.Network;
+using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
 
 namespace OnRailed.Api
@@ -14,6 +16,8 @@ namespace OnRailed.Api
         IModLogger Logger { get; }
         IModConfig Config { get; }
         IEventBus Events { get; }
+        IModRegistries Registries { get; }
+        INetworkService Network { get; }
         IModServiceRegistry Services { get; }
     }
 
@@ -23,6 +27,8 @@ namespace OnRailed.Api
         IModLogger Logger { get; }
         IReadOnlyList<ModMetadata> LoadedMods { get; }
         IEventBus Events { get; }
+        IModRegistries Registries { get; }
+        INetworkService Network { get; }
         IModServiceRegistry Services { get; }
     }
 }

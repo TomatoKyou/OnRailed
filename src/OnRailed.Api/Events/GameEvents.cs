@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 
 namespace OnRailed.Api.Events
 {
@@ -136,6 +137,38 @@ namespace OnRailed.Api.Events
         {
             ScreenPath = screenPath ?? string.Empty;
             JsonContent = jsonContent ?? string.Empty;
+        }
+    }
+
+    public sealed class MultiplayerHandshakeRejectedEvent
+    {
+        public int PeerId { get; }
+        public string Reason { get; }
+        public IReadOnlyList<string> MismatchedMods { get; }
+
+        public MultiplayerHandshakeRejectedEvent(int peerId, string reason, IReadOnlyList<string> mismatchedMods)
+        {
+            PeerId = peerId;
+            Reason = reason ?? string.Empty;
+            MismatchedMods = mismatchedMods != null
+                ? new ReadOnlyCollection<string>(new List<string>(mismatchedMods))
+                : new ReadOnlyCollection<string>(new string[0]);
+        }
+    }
+
+    public sealed class SaveLoadAbortedEvent
+    {
+        public string SavePath { get; }
+        public string Reason { get; }
+        public IReadOnlyList<string> MissingMods { get; }
+
+        public SaveLoadAbortedEvent(string savePath, string reason, IReadOnlyList<string> missingMods)
+        {
+            SavePath = savePath ?? string.Empty;
+            Reason = reason ?? string.Empty;
+            MissingMods = missingMods != null
+                ? new ReadOnlyCollection<string>(new List<string>(missingMods))
+                : new ReadOnlyCollection<string>(new string[0]);
         }
     }
 }

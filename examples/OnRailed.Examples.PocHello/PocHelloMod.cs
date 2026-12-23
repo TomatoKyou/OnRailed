@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Reflection;
 using OnRailed.Api;
 using OnRailed.Api.Config;
+using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.Api.Network;
 
 namespace PocHello
 {
@@ -37,19 +39,29 @@ namespace PocHello
                 SyncPolicy.LocalOnly);
 
             context.Services.Publish<IPocGreetingService>(new PocGreetingService());
+            context.Registries.UiScreens.Register(
+                new ResourceId(context.ModId, "hello_overlay"),
+                new UiScreenDefinition("ui/hello_overlay.ui.json"));
+
+            _subscriptions.Add(context.Network.RegisterChannel(
+                new ResourceId(context.ModId, "ping"),
+                OnPingMessage));
 
             _subscriptions.Add(context.Events.Subscribe<GameInitializedEvent>(OnGameInitialized, EventPriority.Normal));
             _subscriptions.Add(context.Events.Subscribe<GameContentLoadedEvent>(OnGameContentLoaded, EventPriority.Normal));
             _subscriptions.Add(context.Events.Subscribe<UiBuildingEvent>(OnUiBuilding, EventPriority.Monitor));
 
-            _logger.Info("Subscribed to GameInitializedEvent, GameContentLoadedEvent, and UiBuildingEvent via OnRailed.Api (zero HarmonyX or obfuscated symbols).");
+            _logger.Info("Subscribed to lifecycle events, registered UiScreen 'poc_hello:hello_overlay', and bound channel 'poc_hello:ping'.");
         }
 
         public void OnPostInitialize(IModPostContext context)
         {
             bool resolved = context.Services.TryGet<IPocGreetingService>(out IPocGreetingService svc);
+            bool hasScreen = context.Registries.UiScreens.Contains(new ResourceId(context.ModId, "hello_overlay"));
             context.Logger.Info(
                 "OnPostInitialize completed (loadedMods=" + context.LoadedMods.Count +
+                ", registriesFrozen=" + context.Registries.IsFrozen +
+                ", uiScreenRegistered=" + hasScreen +
                 ", greetingService=" + (resolved ? svc.GetGreeting() : "<missing>") + ").");
         }
 
@@ -60,6 +72,11 @@ namespace PocHello
                 _subscriptions[i].Dispose();
             }
             _subscriptions.Clear();
+        }
+
+        private void OnPingMessage(NetworkMessageContext ctx, byte[] payload)
+        {
+            _logger.Debug("Received ping packet from peer " + ctx.SenderPeerId + " (" + (payload != null ? payload.Length : 0) + " bytes).");
         }
 
         private void OnGameInitialized(GameInitializedEvent evt)

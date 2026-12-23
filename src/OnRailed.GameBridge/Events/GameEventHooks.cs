@@ -215,6 +215,8 @@ namespace OnRailed.GameBridge.Events
         private static void OnGameUpdatePostfix(GameTime __0)
         {
             long tick = ++_tickCount;
+            _session?.Multiplayer.PumpPendingEvents();
+
             if (_eventBus == null || !_eventBus.HasSubscribers<GameTickEvent>())
             {
                 return;

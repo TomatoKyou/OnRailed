@@ -285,7 +285,7 @@ namespace OnRailed.Bootstrap
                         session,
                         unrailedPcAssembly,
                         rawUnrailedPcBytes,
-                        () => OnRailedRuntimeHost.LoadAndInitializeMods(session));
+                        () => OnRailedRuntimeHost.LoadAndInitializeMods(session, OnRailedGameBridge.OnRegistriesFrozen));
                 }
                 catch (StrictModLoadException)
                 {

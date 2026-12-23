@@ -2,8 +2,11 @@ using System;
 using System.Reflection;
 using HarmonyLib;
 using OnRailed.Api;
+using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.Events;
 using OnRailed.GameBridge.Isolation;
+using OnRailed.GameBridge.Network;
+using OnRailed.GameBridge.Persistence;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 
@@ -16,11 +19,13 @@ namespace OnRailed.GameBridge
         private static Harmony _harmony;
         private static RuntimeSession _session;
         private static SymbolBindingManager _symbols;
+        private static DynamicEntityTypeGenerator _entityGenerator;
         private static IModLogger _logger;
         private static Action _onDeferredBootReady;
         private static bool _deferredInstalled;
 
         public static SymbolBindingManager Symbols => _symbols;
+        public static DynamicEntityTypeGenerator EntityGenerator => _entityGenerator;
 
         public static void Initialize(
             RuntimeSession session,
@@ -129,9 +134,29 @@ namespace OnRailed.GameBridge
                 }
 
                 int eventHookCount = GameEventHooks.Install(_harmony, _session, _symbols, _logger);
+
+                _entityGenerator = new DynamicEntityTypeGenerator(_symbols, _logger);
+                if (!EntityCreatorInjectionHook.Install(_harmony, _session, _symbols, _entityGenerator, _logger))
+                {
+                    throw new InvalidOperationException("Essential EntityCreatorInjectionHook (j.jc::A() Postfix) failed to install.");
+                }
+
+                int photonSyncCount = GamePhotonTransportBridge.Install(_harmony, _session, _symbols, _logger, out bool photonSyncOk);
+                if (!photonSyncOk)
+                {
+                    throw new InvalidOperationException("Essential GamePhotonTransportBridge (EventCodes 180..183) failed to install.");
+                }
+
+                int sidecarCount = SaveSidecarHooks.Install(_harmony, _session, _symbols, _logger, out bool sidecarOk);
+                if (!sidecarOk)
+                {
+                    throw new InvalidOperationException("Essential SaveSidecarHooks (*.sav.onrailed.json) failed to install.");
+                }
+
                 _logger.Info(
                     "OnRailed.GameBridge phase 2 complete (" + total +
-                    " deferred safety isolation patch(es), " + eventHookCount + " EventBus hook(s) applied).");
+                    " deferred safety isolation patch(es), " + eventHookCount + " EventBus hook(s), " +
+                    photonSyncCount + " Photon sync hook(s), " + sidecarCount + " save sidecar hook(s) applied).");
             }
             catch (Exception ex)
             {
@@ -154,8 +179,30 @@ namespace OnRailed.GameBridge
                 }
                 catch (Exception ex)
                 {
-                    _logger?.Fatal("Unexpected error during deferred mod initialization.", ex);
+                    _logger?.Fatal("Fatal error during deferred mod initialization / registry freeze / dynamic entity emission; aborting startup (fail-closed).", ex);
                     _session?.WriteCrashReport("GameBridge.DeferredModInit", ex);
+                    _session?.LogManager.FlushAndClose();
+                    Environment.Exit(1);
+                }
+            }
+        }
+
+        public static void OnRegistriesFrozen(RuntimeSession session)
+        {
+            if (session == null || _entityGenerator == null)
+            {
+                return;
+            }
+
+            _entityGenerator.GenerateAll(session.IdMapping.CanonicalEntities);
+
+            // Verify every mapped replicable entity has a concrete dynamic proxy binding before entering Game.Run()
+            foreach (var kvp in session.IdMapping.SnapshotEntityIdToResource())
+            {
+                if (!_entityGenerator.TryGetBinding(kvp.Value, out _))
+                {
+                    throw new InvalidOperationException(
+                        "DynamicEntities: Missing emitted CLR proxy binding for registered entity '" + kvp.Value + "' (netId=" + kvp.Key + ").");
                 }
             }
         }

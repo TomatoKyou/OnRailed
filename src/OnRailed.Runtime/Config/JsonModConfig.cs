@@ -12,10 +12,14 @@ namespace OnRailed.Runtime.Config
 {
     public sealed class JsonModConfig : IModConfig
     {
+        private const int MaxRemoteJsonChars = 8192;
+        private const int MaxRemoteJsonDepth = 16;
+
         private readonly object _sync = new object();
         private readonly string _filePath;
         private readonly IModLogger _logger;
         private readonly Dictionary<string, IConfigEntry> _entries = new Dictionary<string, IConfigEntry>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _pendingRemoteOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
         private JObject _root = new JObject();
         private bool _isDirty;
         private bool _hadCorruptLoad;
@@ -63,13 +67,13 @@ namespace OnRailed.Runtime.Config
             string description = "",
             SyncPolicy syncPolicy = SyncPolicy.LocalOnly)
         {
-            if (string.IsNullOrWhiteSpace(section))
+            if (string.IsNullOrWhiteSpace(section) || section.IndexOf('\0') >= 0)
             {
-                throw new ArgumentException("Config section cannot be null or empty.", nameof(section));
+                throw new ArgumentException("Config section cannot be null, empty, or contain NUL.", nameof(section));
             }
-            if (string.IsNullOrWhiteSpace(key))
+            if (string.IsNullOrWhiteSpace(key) || key.IndexOf('\0') >= 0)
             {
-                throw new ArgumentException("Config key cannot be null or empty.", nameof(key));
+                throw new ArgumentException("Config key cannot be null, empty, or contain NUL.", nameof(key));
             }
 
             string compositeKey = section + "\0" + key;
@@ -90,6 +94,20 @@ namespace OnRailed.Runtime.Config
                 T initialValue = loadedFromDisk ? (T)diskValue : CloneValue(defaultValue);
                 var entry = new ConfigEntry<T>(this, section, key, defaultValue, initialValue, description ?? string.Empty, syncPolicy);
                 _entries[compositeKey] = entry;
+
+                if (syncPolicy == SyncPolicy.HostEnforced && _pendingRemoteOverrides.TryGetValue(compositeKey, out string pendingRaw))
+                {
+                    try
+                    {
+                        JToken tok = ParseBoundedRemoteJson(pendingRaw);
+                        object converted = tok.Type == JTokenType.Null ? null : tok.ToObject(typeof(T));
+                        entry.SetRemoteOverride(converted);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Warn("Failed applying pending HostEnforced override for '" + section + "." + key + "': " + ex.Message);
+                    }
+                }
 
                 if (!loadedFromDisk && !_hadCorruptLoad)
                 {
@@ -180,6 +198,107 @@ namespace OnRailed.Runtime.Config
             }
         }
 
+        public Dictionary<string, string> ExportHostEnforcedValues()
+        {
+            var exported = new Dictionary<string, string>(StringComparer.Ordinal);
+            lock (_sync)
+            {
+                foreach (KeyValuePair<string, IConfigEntry> kvp in _entries)
+                {
+                    if (kvp.Value.SyncPolicy != SyncPolicy.HostEnforced)
+                    {
+                        continue;
+                    }
+
+                    object val = kvp.Value.BoxedValue;
+                    JToken token = val != null ? JToken.FromObject(val) : JValue.CreateNull();
+                    exported[kvp.Key] = token.ToString(Formatting.None);
+                }
+            }
+            return exported;
+        }
+
+        public void ApplyRemoteHostOverrides(IReadOnlyDictionary<string, string> rawJsonOverrides)
+        {
+            if (rawJsonOverrides == null)
+            {
+                return;
+            }
+
+            var callbacks = new List<Action>();
+            lock (_sync)
+            {
+                foreach (KeyValuePair<string, string> kvp in rawJsonOverrides)
+                {
+                    if (string.IsNullOrEmpty(kvp.Key) || (kvp.Value != null && kvp.Value.Length > MaxRemoteJsonChars))
+                    {
+                        _logger?.Warn("Rejected oversized or invalid remote config override entry.");
+                        continue;
+                    }
+
+                    if (!_entries.TryGetValue(kvp.Key, out IConfigEntry entry))
+                    {
+                        if (_pendingRemoteOverrides.Count < 1024)
+                        {
+                            _pendingRemoteOverrides[kvp.Key] = kvp.Value;
+                        }
+                        continue;
+                    }
+
+                    // Never allow remote peers to override LocalOnly entries
+                    if (entry.SyncPolicy != SyncPolicy.HostEnforced)
+                    {
+                        _logger?.Warn("Ignored remote config override for LocalOnly entry '" + entry.Section + "." + entry.Key + "'.");
+                        continue;
+                    }
+
+                    if (entry is IConfigEntryInternal internalEntry)
+                    {
+                        try
+                        {
+                            JToken token = ParseBoundedRemoteJson(kvp.Value);
+                            object converted = token.Type == JTokenType.Null ? null : token.ToObject(entry.ValueType);
+                            Action cb = internalEntry.SetRemoteOverride(converted);
+                            if (cb != null) callbacks.Add(cb);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Warn("Failed applying HostEnforced config override for '" + entry.Section + "." + entry.Key + "': " + ex.Message);
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < callbacks.Count; i++)
+            {
+                try { callbacks[i](); }
+                catch (Exception ex) { _logger?.Warn("Config ValueChanged handler threw during ApplyRemoteHostOverrides(): " + ex.Message); }
+            }
+        }
+
+        public void ClearRemoteHostOverrides()
+        {
+            var callbacks = new List<Action>();
+            lock (_sync)
+            {
+                _pendingRemoteOverrides.Clear();
+                foreach (IConfigEntry entry in _entries.Values)
+                {
+                    if (entry is IConfigEntryInternal internalEntry)
+                    {
+                        Action cb = internalEntry.ClearRemoteOverride();
+                        if (cb != null) callbacks.Add(cb);
+                    }
+                }
+            }
+
+            for (int i = 0; i < callbacks.Count; i++)
+            {
+                try { callbacks[i](); }
+                catch (Exception ex) { _logger?.Warn("Config ValueChanged handler threw during ClearRemoteHostOverrides(): " + ex.Message); }
+            }
+        }
+
         private void MarkDirty()
         {
             lock (_sync)
@@ -266,15 +385,37 @@ namespace OnRailed.Runtime.Config
                 _root[entry.Section] = sectionObj;
             }
 
+            object persistedValue = entry is IConfigEntryInternal internalEntry
+                ? internalEntry.LocalBoxedValue
+                : entry.BoxedValue;
+
             var entryObj = new JObject
             {
-                ["value"] = entry.BoxedValue != null ? JToken.FromObject(entry.BoxedValue) : JValue.CreateNull(),
+                ["value"] = persistedValue != null ? JToken.FromObject(persistedValue) : JValue.CreateNull(),
                 ["default"] = entry.BoxedDefaultValue != null ? JToken.FromObject(entry.BoxedDefaultValue) : JValue.CreateNull(),
                 ["description"] = entry.Description ?? string.Empty,
                 ["syncPolicy"] = entry.SyncPolicy.ToString()
             };
 
             sectionObj[entry.Key] = entryObj;
+        }
+
+        private static JToken ParseBoundedRemoteJson(string rawJson)
+        {
+            if (string.IsNullOrEmpty(rawJson))
+            {
+                return JValue.CreateNull();
+            }
+            if (rawJson.Length > MaxRemoteJsonChars)
+            {
+                throw new InvalidDataException("Remote config JSON exceeds maximum length (" + MaxRemoteJsonChars + ").");
+            }
+
+            using (var sr = new StringReader(rawJson))
+            using (var jr = new JsonTextReader(sr) { MaxDepth = MaxRemoteJsonDepth, DateParseHandling = DateParseHandling.None })
+            {
+                return JToken.ReadFrom(jr);
+            }
         }
 
         private static T CloneValue<T>(T value)
@@ -289,14 +430,19 @@ namespace OnRailed.Runtime.Config
 
         private interface IConfigEntryInternal
         {
+            object LocalBoxedValue { get; }
             Action SetValueSilently(object value);
             Action ResetToDefaultSilently();
+            Action SetRemoteOverride(object value);
+            Action ClearRemoteOverride();
         }
 
         private sealed class ConfigEntry<T> : IConfigEntry<T>, IConfigEntryInternal
         {
             private readonly JsonModConfig _owner;
-            private T _value;
+            private T _localValue;
+            private T _remoteValue;
+            private bool _hasRemoteOverride;
 
             public string Section { get; }
             public string Key { get; }
@@ -305,21 +451,42 @@ namespace OnRailed.Runtime.Config
             public Type ValueType => typeof(T);
             public T DefaultValue { get; }
             public object BoxedDefaultValue => DefaultValue;
+            public object LocalBoxedValue => _localValue;
 
             public event EventHandler<T> ValueChanged;
 
             public T Value
             {
-                get => _value;
+                get
+                {
+                    lock (_owner._sync)
+                    {
+                        return _hasRemoteOverride ? _remoteValue : _localValue;
+                    }
+                }
                 set
                 {
-                    if (EqualityComparer<T>.Default.Equals(_value, value))
+                    bool notify = false;
+                    EventHandler<T> handler = null;
+                    lock (_owner._sync)
                     {
-                        return;
+                        if (EqualityComparer<T>.Default.Equals(_localValue, value))
+                        {
+                            return;
+                        }
+                        _localValue = value;
+                        _owner._isDirty = true;
+                        if (!_hasRemoteOverride)
+                        {
+                            handler = ValueChanged;
+                            notify = handler != null;
+                        }
                     }
-                    _value = value;
-                    _owner.MarkDirty();
-                    ValueChanged?.Invoke(this, value);
+
+                    if (notify)
+                    {
+                        handler(this, value);
+                    }
                 }
             }
 
@@ -342,7 +509,7 @@ namespace OnRailed.Runtime.Config
                 Section = section;
                 Key = key;
                 DefaultValue = defaultValue;
-                _value = initialValue;
+                _localValue = initialValue;
                 Description = description;
                 SyncPolicy = syncPolicy;
             }
@@ -355,19 +522,55 @@ namespace OnRailed.Runtime.Config
             public Action SetValueSilently(object value)
             {
                 T converted = ConvertToType(value);
-                if (EqualityComparer<T>.Default.Equals(_value, converted))
+                T previousEffective = Value;
+                _localValue = converted;
+                T currentEffective = Value;
+                if (EqualityComparer<T>.Default.Equals(previousEffective, currentEffective))
                 {
                     return null;
                 }
-                _value = converted;
                 EventHandler<T> handler = ValueChanged;
                 if (handler == null) return null;
-                return () => handler(this, converted);
+                return () => handler(this, currentEffective);
             }
 
             public Action ResetToDefaultSilently()
             {
                 return SetValueSilently(CloneValue(DefaultValue));
+            }
+
+            public Action SetRemoteOverride(object value)
+            {
+                T converted = ConvertToType(value);
+                T previousEffective = Value;
+                _remoteValue = converted;
+                _hasRemoteOverride = true;
+                if (EqualityComparer<T>.Default.Equals(previousEffective, converted))
+                {
+                    return null;
+                }
+                EventHandler<T> handler = ValueChanged;
+                if (handler == null) return null;
+                return () => handler(this, converted);
+            }
+
+            public Action ClearRemoteOverride()
+            {
+                if (!_hasRemoteOverride)
+                {
+                    return null;
+                }
+                T previousEffective = _remoteValue;
+                _hasRemoteOverride = false;
+                _remoteValue = default(T);
+                T restored = _localValue;
+                if (EqualityComparer<T>.Default.Equals(previousEffective, restored))
+                {
+                    return null;
+                }
+                EventHandler<T> handler = ValueChanged;
+                if (handler == null) return null;
+                return () => handler(this, restored);
             }
 
             private static T ConvertToType(object value)
