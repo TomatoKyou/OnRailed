@@ -3,10 +3,14 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Runtime.CompilerServices;
 using OnRailed.Api;
+using OnRailed.Api.Config;
+using OnRailed.Runtime.Assets;
+using OnRailed.Runtime.Audio;
 using OnRailed.Runtime.Config;
 using OnRailed.Runtime.Events;
 using OnRailed.Runtime.Hashing;
 using OnRailed.Runtime.Loader;
+using OnRailed.Runtime.Localization;
 using OnRailed.Runtime.Logging;
 using OnRailed.Runtime.Network;
 using OnRailed.Runtime.Persistence;
@@ -36,6 +40,9 @@ namespace OnRailed.Runtime
         public ModEventBus EventBus { get; }
         public ModServiceRegistry ServiceRegistry { get; }
         public ModRegistryContainer Registries { get; }
+        public ModAssetCatalog Assets { get; }
+        public LocalizationManager Localization { get; }
+        public ModAudioCoordinator Audio { get; }
         public SessionIdMapping IdMapping { get; }
         public PhotonMultiplayerCoordinator Multiplayer { get; }
         public string GameplaySchemaHash { get; private set; } = string.Empty;
@@ -64,6 +71,9 @@ namespace OnRailed.Runtime
             EventBus = new ModEventBus(logManager.CreateLogger("EventBus"));
             ServiceRegistry = new ModServiceRegistry(logManager.CreateLogger("Services"));
             Registries = new ModRegistryContainer(logManager.CreateLogger("Registries"));
+            Assets = new ModAssetCatalog(logManager.CreateLogger("Assets"));
+            Localization = new LocalizationManager(logManager.CreateLogger("Localization"));
+            Audio = new ModAudioCoordinator(Assets, logManager.CreateLogger("Audio"));
             IdMapping = new SessionIdMapping();
             Multiplayer = new PhotonMultiplayerCoordinator(this, logManager.CreateLogger("NetSync"));
             Resolution = resolution;
@@ -123,10 +133,78 @@ namespace OnRailed.Runtime
             }
 
             GameplaySchemaHash = GameplaySchemaHasher.ComputeHex(Registries, Resolution.OrderedMods, initIds);
+            Assets.ScanActiveMods(Resolution.OrderedMods, initIds, Registries, Localization);
             CreateLogger("Registries").Info(
                 "Computed GameplaySchemaHash=" + GameplaySchemaHash +
                 " (replicableEntities=" + Registries.TotalReplicableEntityCount +
                 ", biomes=" + Registries.Biomes.Count + ").");
+        }
+
+        public List<KeyValuePair<ModMetadata, JsonModConfig>> SnapshotModConfigsForUi()
+        {
+            var result = new List<KeyValuePair<ModMetadata, JsonModConfig>>();
+            IReadOnlyList<ModMetadata> mods = _initializedModMetadata;
+            lock (_configSync)
+            {
+                for (int i = 0; i < mods.Count; i++)
+                {
+                    if (_modConfigs.TryGetValue(mods[i].Id, out JsonModConfig cfg))
+                    {
+                        result.Add(new KeyValuePair<ModMetadata, JsonModConfig>(mods[i], cfg));
+                    }
+                }
+            }
+            return result;
+        }
+
+        public bool TryFindConfigEntry(string modId, string section, string key, out JsonModConfig config, out IConfigEntry entry)
+        {
+            config = null;
+            entry = null;
+            if (string.IsNullOrEmpty(modId) || string.IsNullOrEmpty(section) || string.IsNullOrEmpty(key))
+            {
+                return false;
+            }
+
+            lock (_configSync)
+            {
+                if (!_modConfigs.TryGetValue(modId, out config))
+                {
+                    return false;
+                }
+            }
+
+            foreach (IConfigEntry e in config.Entries)
+            {
+                if (string.Equals(e.Section, section, StringComparison.Ordinal) &&
+                    string.Equals(e.Key, key, StringComparison.Ordinal))
+                {
+                    entry = e;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public void SaveAllDirtyConfigs()
+        {
+            List<JsonModConfig> snapshot;
+            lock (_configSync)
+            {
+                snapshot = new List<JsonModConfig>(_modConfigs.Values);
+            }
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                try
+                {
+                    snapshot[i].SaveIfDirty();
+                }
+                catch
+                {
+                }
+            }
         }
 
         public Dictionary<string, Dictionary<string, string>> ExportAllHostEnforcedConfigs()

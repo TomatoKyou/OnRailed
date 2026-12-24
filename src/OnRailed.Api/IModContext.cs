@@ -1,6 +1,9 @@
 using System.Collections.Generic;
+using OnRailed.Api.Assets;
+using OnRailed.Api.Audio;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
+using OnRailed.Api.Localization;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
@@ -19,6 +22,9 @@ namespace OnRailed.Api
         IModRegistries Registries { get; }
         INetworkService Network { get; }
         IModServiceRegistry Services { get; }
+        IAssetService Assets { get; }
+        IAudioService Audio { get; }
+        ILocalizationService Localization { get; }
     }
 
     public interface IModPostContext
@@ -30,5 +36,8 @@ namespace OnRailed.Api
         IModRegistries Registries { get; }
         INetworkService Network { get; }
         IModServiceRegistry Services { get; }
+        IAssetService Assets { get; }
+        IAudioService Audio { get; }
+        ILocalizationService Localization { get; }
     }
 }

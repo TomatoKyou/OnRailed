@@ -26,6 +26,7 @@ namespace PocHello
         private readonly List<IDisposable> _subscriptions = new List<IDisposable>();
         private IModLogger _logger;
         private IConfigEntry<string> _windowTitleConfig;
+        private IConfigEntry<bool> _enableCustomTitleConfig;
         private int _uiScreensObserved;
 
         public void OnInitialize(IModContext context)
@@ -36,6 +37,12 @@ namespace PocHello
                 "WindowTitle",
                 DefaultWindowTitle,
                 "Window title applied when the game loads content.",
+                SyncPolicy.LocalOnly);
+            _enableCustomTitleConfig = context.Config.Bind(
+                "General",
+                "EnableCustomTitle",
+                true,
+                "When enabled, sets the game window title on content load.",
                 SyncPolicy.LocalOnly);
 
             context.Services.Publish<IPocGreetingService>(new PocGreetingService());
@@ -58,10 +65,16 @@ namespace PocHello
         {
             bool resolved = context.Services.TryGet<IPocGreetingService>(out IPocGreetingService svc);
             bool hasScreen = context.Registries.UiScreens.Contains(new ResourceId(context.ModId, "hello_overlay"));
+            string modsTabLabel = context.Localization.Get("onrailed:mods_settings");
             context.Logger.Info(
                 "OnPostInitialize completed (loadedMods=" + context.LoadedMods.Count +
                 ", registriesFrozen=" + context.Registries.IsFrozen +
                 ", uiScreenRegistered=" + hasScreen +
+                ", locale=" + context.Localization.CurrentLocale +
+                ", modsTabLabel='" + modsTabLabel + "'" +
+                ", models=" + context.Assets.RegisteredModels.Count +
+                ", sprites=" + context.Assets.RegisteredSprites.Count +
+                ", sounds=" + context.Assets.RegisteredSounds.Count +
                 ", greetingService=" + (resolved ? svc.GetGreeting() : "<missing>") + ").");
         }
 
@@ -106,7 +119,7 @@ namespace PocHello
         {
             try
             {
-                if (gameInstance == null)
+                if (gameInstance == null || (_enableCustomTitleConfig != null && !_enableCustomTitleConfig.Value))
                 {
                     return;
                 }

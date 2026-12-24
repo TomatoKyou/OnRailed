@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using OnRailed.Api;
+using OnRailed.Api.Assets;
+using OnRailed.Api.Audio;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
+using OnRailed.Api.Localization;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
@@ -157,7 +160,10 @@ namespace OnRailed.Runtime
                     scopedEvents,
                     scopedRegistries,
                     scopedNetwork,
-                    scopedServices);
+                    scopedServices,
+                    session.Assets,
+                    session.Audio,
+                    session.Localization);
 
                 string fullModDir = Path.GetFullPath(mod.DirectoryPath)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -275,7 +281,10 @@ namespace OnRailed.Runtime
                         session.EventBus.CreateScopedBus(handle.Metadata.Id),
                         session.Registries.CreateScopedRegistries(handle.Metadata.Id, handle.Metadata.Environment),
                         session.Multiplayer.CreateScopedNetworkService(handle.Metadata.Id),
-                        session.ServiceRegistry.CreateScopedRegistry(handle.Metadata.Id)));
+                        session.ServiceRegistry.CreateScopedRegistry(handle.Metadata.Id),
+                        session.Assets,
+                        session.Audio,
+                        session.Localization));
                 }
                 catch (Exception ex)
                 {
@@ -345,6 +354,7 @@ namespace OnRailed.Runtime
                 }
             }
 
+            _activeSession?.Audio.Shutdown();
             _activeSession?.Multiplayer.ClearAllChannels();
             _activeSession?.EventBus.Clear();
             _activeSession?.ServiceRegistry.Clear();
@@ -377,6 +387,9 @@ namespace OnRailed.Runtime
             public IModRegistries Registries { get; }
             public INetworkService Network { get; }
             public IModServiceRegistry Services { get; }
+            public IAssetService Assets { get; }
+            public IAudioService Audio { get; }
+            public ILocalizationService Localization { get; }
 
             public ModContextImpl(
                 ModMetadata metadata,
@@ -386,7 +399,10 @@ namespace OnRailed.Runtime
                 IEventBus events,
                 IModRegistries registries,
                 INetworkService network,
-                IModServiceRegistry services)
+                IModServiceRegistry services,
+                IAssetService assets,
+                IAudioService audio,
+                ILocalizationService localization)
             {
                 Metadata = metadata;
                 ModDirectory = modDirectory;
@@ -396,6 +412,9 @@ namespace OnRailed.Runtime
                 Registries = registries;
                 Network = network;
                 Services = services;
+                Assets = assets;
+                Audio = audio;
+                Localization = localization;
             }
         }
 
@@ -408,6 +427,9 @@ namespace OnRailed.Runtime
             public IModRegistries Registries { get; }
             public INetworkService Network { get; }
             public IModServiceRegistry Services { get; }
+            public IAssetService Assets { get; }
+            public IAudioService Audio { get; }
+            public ILocalizationService Localization { get; }
 
             public ModPostContextImpl(
                 string modId,
@@ -416,7 +438,10 @@ namespace OnRailed.Runtime
                 IEventBus events,
                 IModRegistries registries,
                 INetworkService network,
-                IModServiceRegistry services)
+                IModServiceRegistry services,
+                IAssetService assets,
+                IAudioService audio,
+                ILocalizationService localization)
             {
                 ModId = modId;
                 Logger = logger;
@@ -425,6 +450,9 @@ namespace OnRailed.Runtime
                 Registries = registries;
                 Network = network;
                 Services = services;
+                Assets = assets;
+                Audio = audio;
+                Localization = localization;
             }
         }
     }

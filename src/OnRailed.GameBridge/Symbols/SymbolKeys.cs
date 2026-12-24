@@ -44,6 +44,25 @@ namespace OnRailed.GameBridge.Symbols
             public const string BiomeSelector = "BiomeSelector";
             public const string ShopManager = "ShopManager";
             public const string MapChunk = "MapChunk";
+
+            // M4 Asset, Audio, Localization & UI pipeline types
+            public const string VertexPositionColorNormal = "VertexPositionColorNormal";
+            public const string MeshData = "MeshData";
+            public const string MeshPart = "MeshPart";
+            public const string ModelAnimationType = "ModelAnimationType";
+            public const string GameModel = "GameModel";
+            public const string SpriteEntry = "SpriteEntry";
+            public const string LocalizationManager = "LocalizationManager";
+            public const string LocalizationLanguageEnum = "LocalizationLanguageEnum";
+            public const string LocalizationKeyEnum = "LocalizationKeyEnum";
+            public const string AudioManager = "AudioManager";
+            public const string UiParser = "UiParser";
+            public const string SettingsScreen = "SettingsScreen";
+            public const string UiElementBase = "UiElementBase";
+            public const string UiTextLabel = "UiTextLabel";
+            public const string UiToggleWidget = "UiToggleWidget";
+            public const string UiSliderWidget = "UiSliderWidget";
+            public const string UiSelectWidget = "UiSelectWidget";
         }
 
         public static class Methods
@@ -118,6 +137,40 @@ namespace OnRailed.GameBridge.Symbols
             public const string MainMenuCtor = "MainMenuScreen.Ctor";
             public const string MenuWrapperCtor = "MenuWrapperScreen.Ctor";
             public const string PopupDialogCreate = "PopupDialog.Create";
+
+            // M4 Asset, Audio, Localization & UI pipeline methods
+            public const string AssetLoadModels = "AssetManager.LoadModels";
+            public const string AssetLoadSprites = "AssetManager.LoadSprites";
+            public const string AssetLoadSounds = "AssetManager.LoadSounds";
+            public const string AssetLoadInitialAssets = "AssetManager.LoadInitialAssets";
+            public const string VertexCtor = "VertexPositionColorNormal.Ctor";
+            public const string MeshDataCtor = "MeshData.Ctor";
+            public const string MeshDataGetVertices = "MeshData.GetVertices";
+            public const string MeshDataAddIndex = "MeshData.AddIndex";
+            public const string MeshPartCtor = "MeshPart.Ctor";
+            public const string MeshPartSetId = "MeshPart.SetId";
+            public const string GameModelCtor = "GameModel.Ctor";
+            public const string SpriteEntryCtor = "SpriteEntry.Ctor";
+
+            public const string LocalizationGetText = "LocalizationManager.GetText";
+            public const string LocalizationGetTextForLang = "LocalizationManager.GetTextForLang";
+            public const string LocalizationSetLanguage = "LocalizationManager.SetLanguage";
+            public const string LocalizationGetCurrentLanguage = "LocalizationManager.GetCurrentLanguage";
+
+            public const string AudioSetBusVolume = "AudioManager.SetBusVolume";
+
+            public const string UiParserResolveLabel = "UiParser.ResolveLabel";
+            public const string UiParserRegisterWidget = "UiParser.RegisterWidget";
+            public const string UiTextLabelCtor = "UiTextLabel.Ctor";
+            public const string UiToggleWidgetCtor = "UiToggleWidget.Ctor";
+            public const string UiSliderWidgetCtor = "UiSliderWidget.Ctor";
+            public const string UiSelectWidgetCtor = "UiSelectWidget.Ctor";
+            public const string UiSelectWidgetAddChild = "UiSelectWidget.AddChild";
+            public const string UiSelectWidgetGetIndex = "UiSelectWidget.GetIndex";
+
+            public const string SettingsScreenGetMenus = "SettingsScreen.GetMenus";
+            public const string SettingsScreenRegisterAccessibility = "SettingsScreen.RegisterAccessibility";
+            public const string SettingsScreenOnClose = "SettingsScreen.OnClose";
         }
 
         public static class Fields
@@ -131,6 +184,17 @@ namespace OnRailed.GameBridge.Symbols
             public const string EntityCreatorIdToType = "EntityCreator.IdToType";
             public const string EntityCreatorTypeToId = "EntityCreator.TypeToId";
             public const string EntityCreatorTypeToFactory = "EntityCreator.TypeToFactory";
+
+            // M4 Asset, Audio & UI fields
+            public const string AssetModelsDict = "AssetManager.ModelsDict";
+            public const string AssetMeshPartList = "AssetManager.MeshPartList";
+            public const string AssetSpritesDict = "AssetManager.SpritesDict";
+            public const string AssetAudioManager = "AssetManager.AudioManager";
+            public const string AudioStudioSystem = "AudioManager.StudioSystem";
+            public const string SettingsScreenUiParser = "SettingsScreen.UiParser";
+            public const string UiToggleOnChanged = "UiToggleWidget.OnChanged";
+            public const string UiSliderOnChanged = "UiSliderWidget.OnChanged";
+            public const string UiSelectOnChanged = "UiSelectWidget.OnChanged";
         }
 
         public static readonly string[] RequiredTypes =
@@ -169,7 +233,24 @@ namespace OnRailed.GameBridge.Symbols
             Types.BiomeEnum,
             Types.BiomeSelector,
             Types.ShopManager,
-            Types.MapChunk
+            Types.MapChunk,
+            Types.VertexPositionColorNormal,
+            Types.MeshData,
+            Types.MeshPart,
+            Types.ModelAnimationType,
+            Types.GameModel,
+            Types.SpriteEntry,
+            Types.LocalizationManager,
+            Types.LocalizationLanguageEnum,
+            Types.LocalizationKeyEnum,
+            Types.AudioManager,
+            Types.UiParser,
+            Types.SettingsScreen,
+            Types.UiElementBase,
+            Types.UiTextLabel,
+            Types.UiToggleWidget,
+            Types.UiSliderWidget,
+            Types.UiSelectWidget
         };
 
         public static readonly string[] RequiredMethods =
@@ -230,7 +311,35 @@ namespace OnRailed.GameBridge.Symbols
             Methods.ScreenManagerPopAll,
             Methods.ScreenManagerPush,
             Methods.MainMenuCtor,
-            Methods.MenuWrapperCtor
+            Methods.MenuWrapperCtor,
+            Methods.AssetLoadModels,
+            Methods.AssetLoadSprites,
+            Methods.AssetLoadSounds,
+            Methods.AssetLoadInitialAssets,
+            Methods.VertexCtor,
+            Methods.MeshDataCtor,
+            Methods.MeshDataGetVertices,
+            Methods.MeshDataAddIndex,
+            Methods.MeshPartCtor,
+            Methods.MeshPartSetId,
+            Methods.GameModelCtor,
+            Methods.SpriteEntryCtor,
+            Methods.LocalizationGetText,
+            Methods.LocalizationGetTextForLang,
+            Methods.LocalizationSetLanguage,
+            Methods.LocalizationGetCurrentLanguage,
+            Methods.AudioSetBusVolume,
+            Methods.UiParserResolveLabel,
+            Methods.UiParserRegisterWidget,
+            Methods.UiTextLabelCtor,
+            Methods.UiToggleWidgetCtor,
+            Methods.UiSliderWidgetCtor,
+            Methods.UiSelectWidgetCtor,
+            Methods.UiSelectWidgetAddChild,
+            Methods.UiSelectWidgetGetIndex,
+            Methods.SettingsScreenGetMenus,
+            Methods.SettingsScreenRegisterAccessibility,
+            Methods.SettingsScreenOnClose
         };
 
         public static readonly string[] RequiredFields =
@@ -242,7 +351,16 @@ namespace OnRailed.GameBridge.Symbols
             Fields.PhotonRoomPeerIsHost,
             Fields.EntityCreatorIdToType,
             Fields.EntityCreatorTypeToId,
-            Fields.EntityCreatorTypeToFactory
+            Fields.EntityCreatorTypeToFactory,
+            Fields.AssetModelsDict,
+            Fields.AssetMeshPartList,
+            Fields.AssetSpritesDict,
+            Fields.AssetAudioManager,
+            Fields.AudioStudioSystem,
+            Fields.SettingsScreenUiParser,
+            Fields.UiToggleOnChanged,
+            Fields.UiSliderOnChanged,
+            Fields.UiSelectOnChanged
         };
     }
 }

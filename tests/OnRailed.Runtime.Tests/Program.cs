@@ -10,16 +10,20 @@ using OnRailed.Api.Content;
 using OnRailed.Api.Events;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
+using OnRailed.Runtime.Assets;
 using OnRailed.Runtime.Config;
 using OnRailed.Runtime.Events;
 using OnRailed.Runtime.Hashing;
 using OnRailed.Runtime.Loader;
+using OnRailed.Runtime.Localization;
+using OnRailed.Runtime.Logging;
 using OnRailed.Runtime.Manifest;
 using OnRailed.Runtime.Network;
 using OnRailed.Runtime.Persistence;
 using OnRailed.Runtime.Registries;
 using OnRailed.Runtime.Services;
 using OnRailed.Runtime.Symbols;
+using OnRailed.Runtime.Ui;
 using OnRailed.Runtime.Versioning;
 
 namespace OnRailed.Runtime.Tests
@@ -53,6 +57,10 @@ namespace OnRailed.Runtime.Tests
             Run("GameplaySchemaHasher data normalization & presentation asset exclusion", TestGameplaySchemaHasher);
             Run("SaveSidecarMetadata round-trip, ID rebinding & maxSavedUshort+1 allocation", TestSaveSidecarAndIdRebinding);
             Run("JsonModConfig HostEnforced remote override without disk pollution", TestHostEnforcedConfigOverlay);
+            Run("VoxModelParser & ObjModelParser face culling, palette, MTL & normals", TestVoxAndObjParsers);
+            Run("ShelfAtlasPacker deterministic padded packing, multi-page & oversized", TestShelfAtlasPacker);
+            Run("LocalizationManager BCP-47/Unrailed locale sync & ModAssetCatalog scan", TestLocalizationAndAssetCatalog);
+            Run("ModConfigUiGenerator native Settings.ui JSON DSL generation", TestModConfigUiGenerator);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -981,6 +989,241 @@ namespace OnRailed.Runtime.Tests
 
                 cfg.ClearRemoteHostOverrides();
                 Assert(Math.Abs(speed.Value - 1.0) < 1e-9, "ClearRemoteHostOverrides did not restore local value.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static byte[] BuildMinimalVoxTwoAdjacentVoxels()
+        {
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.ASCII))
+            {
+                // Build child chunks first into memory
+                byte[] children;
+                using (var cm = new MemoryStream())
+                using (var cbw = new BinaryWriter(cm, System.Text.Encoding.ASCII))
+                {
+                    // SIZE chunk (2x1x1)
+                    cbw.Write(System.Text.Encoding.ASCII.GetBytes("SIZE"));
+                    cbw.Write(12);
+                    cbw.Write(0);
+                    cbw.Write(2);
+                    cbw.Write(1);
+                    cbw.Write(1);
+
+                    // XYZI chunk (2 adjacent voxels at (0,0,0) color 1 and (1,0,0) color 2)
+                    cbw.Write(System.Text.Encoding.ASCII.GetBytes("XYZI"));
+                    cbw.Write(4 + 2 * 4);
+                    cbw.Write(0);
+                    cbw.Write(2);
+                    cbw.Write((byte)0); cbw.Write((byte)0); cbw.Write((byte)0); cbw.Write((byte)1);
+                    cbw.Write((byte)1); cbw.Write((byte)0); cbw.Write((byte)0); cbw.Write((byte)2);
+
+                    // RGBA chunk (256 entries; entry 0 -> colorIndex 1 = red, entry 1 -> colorIndex 2 = green)
+                    cbw.Write(System.Text.Encoding.ASCII.GetBytes("RGBA"));
+                    cbw.Write(1024);
+                    cbw.Write(0);
+                    cbw.Write((byte)255); cbw.Write((byte)10); cbw.Write((byte)20); cbw.Write((byte)255);
+                    cbw.Write((byte)30); cbw.Write((byte)240); cbw.Write((byte)40); cbw.Write((byte)255);
+                    for (int i = 2; i < 256; i++)
+                    {
+                        cbw.Write((byte)255); cbw.Write((byte)255); cbw.Write((byte)255); cbw.Write((byte)255);
+                    }
+                    children = cm.ToArray();
+                }
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("VOX "));
+                bw.Write(150);
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("MAIN"));
+                bw.Write(0);
+                bw.Write(children.Length);
+                bw.Write(children);
+                return ms.ToArray();
+            }
+        }
+
+        private static void TestVoxAndObjParsers()
+        {
+            // 1. MagicaVoxel .vox: 2 adjacent voxels share 2 interior faces -> 12 - 2 = 10 exposed quads = 40 verts, 60 indices!
+            byte[] voxBytes = BuildMinimalVoxTwoAdjacentVoxels();
+            List<MeshFrameData> frames = VoxModelParser.ParseBytes(voxBytes, "test_vox", scale: 1.0f);
+            Assert(frames.Count == 1, "Expected 1 VOX frame.");
+            Assert(frames[0].Vertices.Count == 40, "Expected 40 culled vertices (10 faces * 4), got " + frames[0].Vertices.Count);
+            Assert(frames[0].Indices.Count == 60, "Expected 60 culled indices (10 faces * 6), got " + frames[0].Indices.Count);
+            Assert(frames[0].Vertices.Any(v => v.R == 255 && v.G == 10 && v.B == 20), "Custom RGBA palette color #1 not applied.");
+            Assert(frames[0].Vertices.Any(v => v.R == 30 && v.G == 240 && v.B == 40), "Custom RGBA palette color #2 not applied.");
+
+            // 2. Wavefront .obj + .mtl quad triangulation + negative indices + auto-normals
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_obj_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                File.WriteAllText(Path.Combine(tempDir, "mat.mtl"), "newmtl red_paint\nKd 1.0 0.0 0.5\n");
+                string objText =
+                    "mtllib mat.mtl\n" +
+                    "v 0 0 0\n" +
+                    "v 1 0 0\n" +
+                    "v 1 0 1\n" +
+                    "v 0 0 1\n" +
+                    "usemtl red_paint\n" +
+                    "f -4 -3 -2 -1\n";
+
+                MeshFrameData objMesh = ObjModelParser.ParseText(objText, "quad_test", tempDir, scale: 2.0f);
+                Assert(objMesh.Vertices.Count == 6 && objMesh.Indices.Count == 6,
+                    "Quad fan triangulation should produce 2 triangles (6 verts, 6 indices).");
+                Assert(objMesh.Vertices[0].R == 255 && objMesh.Vertices[0].G == 0 && Math.Abs(objMesh.Vertices[0].B - 128) <= 1,
+                    "MTL Kd diffuse color was not applied.");
+                Assert(Math.Abs(Math.Abs(objMesh.Vertices[0].Ny) - 1.0f) < 1e-4f,
+                    "Auto-computed flat normal should be unit ±Y.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestShelfAtlasPacker()
+        {
+            var inputs = new List<AtlasInputRect>
+            {
+                new AtlasInputRect("mod:a", 64, 64),
+                new AtlasInputRect("mod:b", 128, 32),
+                new AtlasInputRect("mod:c", 128, 128),
+                new AtlasInputRect("mod:d", 200, 150),
+                new AtlasInputRect("mod:huge", 4096, 2048)
+            };
+
+            AtlasPackResult pack = ShelfAtlasPacker.Pack(inputs, maxAtlasSize: 256, padding: 2);
+            Assert(pack.StandaloneKeys.Count == 1 && pack.StandaloneKeys[0] == "mod:huge",
+                "Oversized sprite must be routed to StandaloneKeys.");
+            Assert(pack.Pages.Count >= 1, "Expected at least 1 packed atlas page.");
+
+            // Verify every non-oversized sprite was placed exactly once and no two rects overlap on the same page
+            int placedCount = 0;
+            for (int p = 0; p < pack.Pages.Count; p++)
+            {
+                AtlasPagePlan page = pack.Pages[p];
+                Assert(page.Width <= 256 && page.Height <= 256, "Atlas page exceeded maxAtlasSize.");
+                for (int i = 0; i < page.Placements.Count; i++)
+                {
+                    AtlasPlacement a = page.Placements[i];
+                    Assert(a.X >= 0 && a.Y >= 0 && a.X + a.Width <= page.Width && a.Y + a.Height <= page.Height,
+                        "Placement out of atlas page bounds: " + a.Key);
+                    for (int j = i + 1; j < page.Placements.Count; j++)
+                    {
+                        AtlasPlacement b = page.Placements[j];
+                        bool overlap = a.X < b.X + b.Width && a.X + a.Width > b.X &&
+                                       a.Y < b.Y + b.Height && a.Y + a.Height > b.Y;
+                        Assert(!overlap, "Overlapping atlas placements: " + a.Key + " vs " + b.Key);
+                    }
+                    placedCount++;
+                }
+            }
+            Assert(placedCount == 4, "All 4 packable sprites must be placed, got " + placedCount);
+        }
+
+        private static void TestLocalizationAndAssetCatalog()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_m4assets_" + Guid.NewGuid().ToString("N"));
+            string modDir = Path.Combine(tempDir, "sample_mod");
+            Directory.CreateDirectory(Path.Combine(modDir, "assets", "models"));
+            Directory.CreateDirectory(Path.Combine(modDir, "assets", "textures"));
+            Directory.CreateDirectory(Path.Combine(modDir, "assets", "sounds"));
+            Directory.CreateDirectory(Path.Combine(modDir, "assets", "ui"));
+            Directory.CreateDirectory(Path.Combine(modDir, "assets", "lang"));
+
+            try
+            {
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "models", "crate.vox"), BuildMinimalVoxTwoAdjacentVoxels());
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "models", "my-laser.v2.vox"), BuildMinimalVoxTwoAdjacentVoxels());
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "textures", "icon.png"), new byte[] { 137, 80, 78, 71 });
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "textures", ".DS_Store"), new byte[] { 0 });
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "sounds", "ding.ogg"), new byte[] { 79, 103, 103, 83 });
+                File.WriteAllText(Path.Combine(modDir, "assets", "ui", "panel.ui.json"), "[[],[],[\"text\",\"hi\"]]");
+                File.WriteAllText(Path.Combine(modDir, "assets", "lang", "en.json"), "{\"sample_mod:hello\":\"Hello!\",\"Settings\":\"Modded Settings\"}");
+                File.WriteAllText(Path.Combine(modDir, "assets", "lang", "ja.json"), "{\"sample_mod:hello\":\"こんにちは！\"}");
+
+                var manifest = new ModManifest
+                {
+                    SchemaVersion = 1,
+                    Id = "sample_mod",
+                    Version = "1.0.0",
+                    Name = "Sample Mod",
+                    Environment = "client"
+                };
+                var mod = new DiscoveredMod(modDir, Path.Combine(modDir, "onrailed.mod.json"), manifest, SemVersion.Parse("1.0.0"), ModEnvironment.Client);
+
+                var loc = new LocalizationManager();
+                loc.AttachVanillaFallback((k, l) => k == "Settings" && l == "ja" ? "設定" : null);
+                var catalog = new ModAssetCatalog();
+                catalog.ScanActiveMods(new[] { mod }, new HashSet<string>(new[] { "sample_mod" }), null, loc);
+
+                Assert(catalog.HasModel(new ResourceId("sample_mod", "crate")), "VOX model was not cataloged.");
+                Assert(catalog.HasModel(new ResourceId("sample_mod", "my_laser_v2")), "Hyphen/dot filename normalization failed.");
+                Assert(catalog.HasSprite(new ResourceId("sample_mod", "icon")), "PNG sprite was not cataloged.");
+                Assert(catalog.RegisteredSprites.Count == 1, ".DS_Store must be ignored by ModAssetCatalog.");
+                Assert(catalog.HasSound(new ResourceId("sample_mod", "ding")), "OGG sound was not cataloged.");
+                Assert(catalog.TryGetUiJson("sample_mod:panel.ui.json", out string uiJson) && uiJson.Contains("hi"), "UI json lookup failed.");
+
+                // Locale normalization & precedence: exact mod locale -> vanilla locale -> mod "en" fallback
+                loc.SetCurrentLocale("Japanese");
+                Assert(loc.CurrentLocale == "ja", "Expected 'Japanese' -> 'ja', got " + loc.CurrentLocale);
+                Assert(loc.Get("sample_mod:hello") == "こんにちは！", "Japanese translation lookup failed.");
+                Assert(loc.Get("Settings") == "設定", "Mod en.json must NOT clobber vanilla Japanese localization!");
+                Assert(loc.Get("onrailed:mods_settings") == "Mod設定", "Built-in Japanese Mods settings label failed.");
+
+                loc.SetCurrentLocale("ChineseSimpl");
+                Assert(loc.CurrentLocale == "zh-cn", "Expected 'ChineseSimpl' -> 'zh-cn'.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private enum SampleMode { Normal, Turbo, Chaos }
+
+        private static void TestModConfigUiGenerator()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_uicfg_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var core = new CoreConfig();
+                var logMgr = LogManager.Initialize(tempDir, LogLevel.Warn, 1, null);
+                var manifest = new ModManifest
+                {
+                    SchemaVersion = 1,
+                    Id = "cool_mod",
+                    Version = "2.0.0",
+                    Name = "Cool \"Quoted\" Mod",
+                    Environment = "both"
+                };
+                var mod = new DiscoveredMod(tempDir, Path.Combine(tempDir, "onrailed.mod.json"), manifest, SemVersion.Parse("2.0.0"), ModEnvironment.Both);
+                var res = new ModResolutionResult(new List<DiscoveredMod> { mod }, new List<RejectedMod>(), new List<string>());
+                var session = new RuntimeSession(tempDir, new SemVersion(0, 1, 0), "13338815", core, logMgr, res);
+                session.SetInitializedMods(new List<ModMetadata> { mod.Metadata });
+
+                var cfg = new JsonModConfig(Path.Combine(tempDir, "cool_mod.json"));
+                cfg.Bind("Gameplay", "EnableLaser", true, "Laser toggle", SyncPolicy.HostEnforced);
+                cfg.Bind("Gameplay", "SpeedFactor", 1.5f, "Speed multiplier", SyncPolicy.HostEnforced);
+                cfg.Bind("Gameplay", "NegativeOffset", -10, "Negative int stays read-only", SyncPolicy.LocalOnly);
+                cfg.Bind("Gameplay", "Mode", SampleMode.Turbo, "Game mode", SyncPolicy.LocalOnly);
+                cfg.Bind("UI", "Banner", "Hello", "Text label", SyncPolicy.LocalOnly);
+                session.RegisterModConfig("cool_mod", cfg);
+
+                string uiJson = ModConfigUiGenerator.GenerateSettingsUiJson(session);
+                JArray parsed = JArray.Parse(uiJson);
+                Assert(parsed.Count == 3, "Unrailed JSON UI DSL root must be a 3-element array [styles, macros, root].");
+                Assert(uiJson.Contains("OnRailedToggle") && uiJson.Contains("OnRailedNumber") && uiJson.Contains("OnRailedEnum"),
+                    "Generated Settings UI missing expected OnRailed widgets.");
+                Assert(!uiJson.Contains("\"OnRailedNumber\",\"cool_mod\",\"Gameplay\",\"NegativeOffset\""),
+                    "Negative numeric config must NOT bind to min=0 slider widget.");
+                Assert(uiJson.Contains("[Host]"), "HostEnforced entries should display [Host] badge.");
+                logMgr.FlushAndClose();
             }
             finally
             {

@@ -2,12 +2,16 @@ using System;
 using System.Reflection;
 using HarmonyLib;
 using OnRailed.Api;
+using OnRailed.GameBridge.Assets;
+using OnRailed.GameBridge.Audio;
 using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.Events;
 using OnRailed.GameBridge.Isolation;
+using OnRailed.GameBridge.Localization;
 using OnRailed.GameBridge.Network;
 using OnRailed.GameBridge.Persistence;
 using OnRailed.GameBridge.Symbols;
+using OnRailed.GameBridge.Ui;
 using OnRailed.Runtime;
 
 namespace OnRailed.GameBridge
@@ -153,10 +157,35 @@ namespace OnRailed.GameBridge
                     throw new InvalidOperationException("Essential SaveSidecarHooks (*.sav.onrailed.json) failed to install.");
                 }
 
+                int assetHookCount = ModelAndSpriteInjectionHooks.Install(_harmony, _session, _symbols, _logger, out bool assetHooksOk);
+                if (!assetHooksOk)
+                {
+                    throw new InvalidOperationException("Essential ModelAndSpriteInjectionHooks (L.Lg models/sprites) failed to install.");
+                }
+
+                int audioHookCount = FmodAudioBackend.Install(_harmony, _session, _symbols, _logger, out bool audioHooksOk);
+                if (!audioHooksOk)
+                {
+                    throw new InvalidOperationException("Essential FmodAudioBackend (h.hX / libfmod) failed to install.");
+                }
+
+                int locHookCount = LocalizationHooks.Install(_harmony, _session, _symbols, _logger, out bool locHooksOk);
+                if (!locHooksOk)
+                {
+                    throw new InvalidOperationException("Essential LocalizationHooks (H.HU / H.HA) failed to install.");
+                }
+
+                int uiHookCount = UiDslAndConfigScreenHooks.Install(_harmony, _session, _symbols, _logger, out bool uiHooksOk);
+                if (!uiHooksOk)
+                {
+                    throw new InvalidOperationException("Essential UiDslAndConfigScreenHooks (L.Lg::D / H.Ha) failed to install.");
+                }
+
                 _logger.Info(
                     "OnRailed.GameBridge phase 2 complete (" + total +
                     " deferred safety isolation patch(es), " + eventHookCount + " EventBus hook(s), " +
-                    photonSyncCount + " Photon sync hook(s), " + sidecarCount + " save sidecar hook(s) applied).");
+                    photonSyncCount + " Photon sync hook(s), " + sidecarCount + " save sidecar hook(s), " +
+                    (assetHookCount + audioHookCount + locHookCount + uiHookCount) + " M4 asset/audio/loc/UI hook(s) applied).");
             }
             catch (Exception ex)
             {

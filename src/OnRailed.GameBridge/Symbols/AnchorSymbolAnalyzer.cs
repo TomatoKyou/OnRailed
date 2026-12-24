@@ -913,6 +913,13 @@ namespace OnRailed.GameBridge.Symbols
                 trainType,
                 typeByFullName);
 
+            ResolveAssetAudioLocalizationUiSymbols(
+                map,
+                assetManagerType,
+                methodsByString,
+                allTypes,
+                typeByFullName);
+
             var missing = new List<string>();
             for (int i = 0; i < SymbolKeys.RequiredTypes.Length; i++)
             {
@@ -1739,6 +1746,678 @@ namespace OnRailed.GameBridge.Symbols
                     CollectAllTypes(td.NestedTypes, allTypes, byName);
                 }
             }
+        }
+
+        private static void ResolveAssetAudioLocalizationUiSymbols(
+            SymbolMap map,
+            TypeDefinition assetManagerType,
+            Dictionary<string, List<MethodDefinition>> methodsByString,
+            List<TypeDefinition> allTypes,
+            Dictionary<string, TypeDefinition> typeByFullName)
+        {
+            // 17. AssetManager (L.Lg) models, sprites, sounds, and initial assets
+            if (assetManagerType != null)
+            {
+                // 17a. 3D model pipeline: Content/meshes/models.xnb -> L.Lg::A(Action<h.hM>), L.Lg::m(), h.hU, K.Kc, h.hl, h.hj+Type, h.hM
+                MethodDefinition loadModelsStream = FindMethodPredicate(
+                    assetManagerType,
+                    m => m.IsStatic &&
+                         m.HasBody &&
+                         m.Parameters.Count == 1 &&
+                         m.Parameters[0].ParameterType is GenericInstanceType git &&
+                         git.ElementType.FullName == "System.Action`1" &&
+                         ReferencesString(m, "Content/meshes/models.xnb"));
+
+                TypeDefinition gameModelType = null;
+                TypeDefinition meshPartType = null;
+                TypeDefinition meshDataType = null;
+                TypeDefinition vertexType = null;
+                TypeDefinition animEnumType = null;
+
+                if (loadModelsStream != null &&
+                    loadModelsStream.Parameters[0].ParameterType is GenericInstanceType actionGit &&
+                    typeByFullName.TryGetValue(actionGit.GenericArguments[0].FullName, out gameModelType))
+                {
+                    RegisterType(map, SymbolKeys.Types.GameModel, gameModelType);
+
+                    // Inspect newobj instructions inside LoadModelsStream to find K.Kc, h.hU, h.hl, h.hM ctors
+                    var ins = loadModelsStream.Body.Instructions;
+                    for (int i = 0; i < ins.Count; i++)
+                    {
+                        if (ins[i].OpCode != OpCodes.Newobj || !(ins[i].Operand is MethodReference ctorRef)) continue;
+                        MethodDefinition ctorDef = ResolveMethodDefinition(ctorRef, typeByFullName);
+                        if (ctorDef == null) continue;
+
+                        if (ctorDef.DeclaringType == gameModelType && ctorDef.Parameters.Count == 4)
+                        {
+                            RegisterMethod(map, SymbolKeys.Methods.GameModelCtor, ctorDef);
+                            if (ctorDef.Parameters[0].ParameterType is GenericInstanceType dictGit &&
+                                dictGit.GenericArguments.Count == 2)
+                            {
+                                if (typeByFullName.TryGetValue(dictGit.GenericArguments[0].FullName, out animEnumType))
+                                {
+                                    RegisterType(map, SymbolKeys.Types.ModelAnimationType, animEnumType);
+                                }
+                                if (dictGit.GenericArguments[1] is GenericInstanceType listGit &&
+                                    listGit.GenericArguments.Count == 1 &&
+                                    typeByFullName.TryGetValue(listGit.GenericArguments[0].FullName, out meshPartType))
+                                {
+                                    RegisterType(map, SymbolKeys.Types.MeshPart, meshPartType);
+                                }
+                            }
+                        }
+                        else if (ctorDef.Parameters.Count == 3 &&
+                                 ctorDef.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3" &&
+                                 ctorDef.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3" &&
+                                 ctorDef.Parameters[2].ParameterType.FullName == "Microsoft.Xna.Framework.Color")
+                        {
+                            vertexType = ctorDef.DeclaringType;
+                            RegisterType(map, SymbolKeys.Types.VertexPositionColorNormal, vertexType);
+                            RegisterMethod(map, SymbolKeys.Methods.VertexCtor, ctorDef);
+                        }
+                        else if (ctorDef.Parameters.Count == 2 &&
+                                 ctorDef.Parameters[1].ParameterType.FullName.StartsWith("System.Nullable`1<Microsoft.Xna.Framework.Matrix>", StringComparison.Ordinal) &&
+                                 typeByFullName.TryGetValue(ctorDef.Parameters[0].ParameterType.FullName, out TypeDefinition paramMeshData))
+                        {
+                            // h.hl::.ctor(K.Kc, Matrix?) -> reliably discovers K.Kc from h.hl ctor parameter
+                            meshDataType = paramMeshData;
+                            RegisterType(map, SymbolKeys.Types.MeshData, meshDataType);
+                            MethodDefinition mdCtor = FindMethodPredicate(
+                                meshDataType,
+                                m => m.IsConstructor && !m.IsStatic && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Int32");
+                            RegisterMethod(map, SymbolKeys.Methods.MeshDataCtor, mdCtor);
+                        }
+                    }
+
+                    if (meshPartType != null && meshDataType != null)
+                    {
+                        MethodDefinition meshPartCtor = FindMethodPredicate(
+                            meshPartType,
+                            m => m.IsConstructor &&
+                                 !m.IsStatic &&
+                                 m.Parameters.Count == 2 &&
+                                 m.Parameters[0].ParameterType.FullName == meshDataType.FullName);
+                        RegisterMethod(map, SymbolKeys.Methods.MeshPartCtor, meshPartCtor);
+
+                        MethodDefinition meshPartSetId = FindMethodPredicate(
+                            meshPartType,
+                            m => !m.IsStatic &&
+                                 !m.IsConstructor &&
+                                 m.ReturnType.FullName == "System.Void" &&
+                                 m.Parameters.Count == 1 &&
+                                 m.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                                 m.HasBody &&
+                                 m.Body.Instructions.Count <= 8);
+                        RegisterMethod(map, SymbolKeys.Methods.MeshPartSetId, meshPartSetId);
+                    }
+
+                    if (meshDataType != null && vertexType != null)
+                    {
+                        string listVertName = "System.Collections.Generic.List`1<" + vertexType.FullName + ">";
+                        MethodDefinition getVerts = FindMethodPredicate(
+                            meshDataType,
+                            m => !m.IsStatic &&
+                                 m.Parameters.Count == 0 &&
+                                 m.ReturnType.FullName == listVertName);
+                        RegisterMethod(map, SymbolKeys.Methods.MeshDataGetVertices, getVerts);
+
+                        // K.Kc::a(int): private void(int) that adds an index to List<short> or promotes to List<int> (> 32767)
+                        MethodDefinition addIndex = FindMethodPredicate(
+                            meshDataType,
+                            m => !m.IsStatic &&
+                                 !m.IsConstructor &&
+                                 m.ReturnType.FullName == "System.Void" &&
+                                 m.Parameters.Count == 1 &&
+                                 m.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                                 m.HasBody &&
+                                 ReferencesInt32(m, 32767));
+                        RegisterMethod(map, SymbolKeys.Methods.MeshDataAddIndex, addIndex);
+                    }
+
+                    // L.Lg::m() is virtual, calls A(Action<hM>) (exact parameter type match!), and populates BsK
+                    MethodDefinition loadModels = FindMethodPredicate(
+                        assetManagerType,
+                        m => !m.IsStatic &&
+                             m.IsVirtual &&
+                             !m.IsConstructor &&
+                             m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 0 &&
+                             m.HasBody &&
+                             CallsMethod(m, loadModelsStream));
+                    RegisterMethod(map, SymbolKeys.Methods.AssetLoadModels, loadModels);
+                }
+
+                // 17b. 2D sprite pipeline: Content/sprites/info -> L.Lg::M(), L.Lg::Bsl, K.KH
+                MethodDefinition loadSprites = FindMethodPredicate(
+                    assetManagerType,
+                    m => !m.IsStatic &&
+                         !m.IsConstructor &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         ReferencesString(m, "Content/sprites/info"));
+                RegisterMethod(map, SymbolKeys.Methods.AssetLoadSprites, loadSprites);
+
+                // 17c. Sounds & Initial assets
+                MethodDefinition loadSounds = FindMethodPredicate(
+                    assetManagerType,
+                    m => !m.IsStatic &&
+                         !m.IsConstructor &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         (ReferencesString(m, "Content\\sounds\\Master Bank.bank") ||
+                          ReferencesString(m, "Content/sounds/Master Bank.bank")));
+                RegisterMethod(map, SymbolKeys.Methods.AssetLoadSounds, loadSounds);
+
+                MethodDefinition loadInitial = FindMethodPredicate(
+                    assetManagerType,
+                    m => !m.IsStatic &&
+                         !m.IsConstructor &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         ReferencesString(m, "fonts/fontUnicode"));
+                RegisterMethod(map, SymbolKeys.Methods.AssetLoadInitialAssets, loadInitial);
+
+                // 17d. AssetManager fields: Bsj (Dictionary<string, hM>), BsK (List<hl>), Bsl (Dictionary<string, KH>), Bsa (h.hX)
+                TypeDefinition audioManagerType = FindOuterDeclaringTypeByString(methodsByString, "bus:/Music/Atmosphere");
+                if (audioManagerType != null)
+                {
+                    RegisterType(map, SymbolKeys.Types.AudioManager, audioManagerType);
+                }
+
+                TypeDefinition spriteEntryType = null;
+                for (int i = 0; i < assetManagerType.Fields.Count; i++)
+                {
+                    FieldDefinition fd = assetManagerType.Fields[i];
+                    if (fd.IsStatic) continue;
+
+                    if (gameModelType != null &&
+                        fd.FieldType is GenericInstanceType dictModel &&
+                        dictModel.ElementType.FullName == "System.Collections.Generic.Dictionary`2" &&
+                        dictModel.GenericArguments[0].FullName == "System.String" &&
+                        dictModel.GenericArguments[1].FullName == gameModelType.FullName)
+                    {
+                        RegisterField(map, SymbolKeys.Fields.AssetModelsDict, fd, isStatic: false);
+                    }
+                    else if (meshPartType != null &&
+                             fd.FieldType is GenericInstanceType listPart &&
+                             listPart.ElementType.FullName == "System.Collections.Generic.List`1" &&
+                             listPart.GenericArguments[0].FullName == meshPartType.FullName)
+                    {
+                        RegisterField(map, SymbolKeys.Fields.AssetMeshPartList, fd, isStatic: false);
+                    }
+                    else if (audioManagerType != null &&
+                             string.Equals(fd.FieldType.FullName, audioManagerType.FullName, StringComparison.Ordinal))
+                    {
+                        RegisterField(map, SymbolKeys.Fields.AssetAudioManager, fd, isStatic: false);
+                    }
+                    else if (fd.FieldType is GenericInstanceType dictSprite &&
+                             dictSprite.ElementType.FullName == "System.Collections.Generic.Dictionary`2" &&
+                             dictSprite.GenericArguments[0].FullName == "System.String" &&
+                             typeByFullName.TryGetValue(dictSprite.GenericArguments[1].FullName, out TypeDefinition candidateSprite))
+                    {
+                        MethodDefinition spriteCtor = FindMethodPredicate(
+                            candidateSprite,
+                            m => m.IsConstructor &&
+                                 !m.IsStatic &&
+                                 m.Parameters.Count == 6 &&
+                                 m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Graphics.Texture2D" &&
+                                 m.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Rectangle" &&
+                                 m.Parameters[2].ParameterType.FullName == "Microsoft.Xna.Framework.Rectangle" &&
+                                 m.Parameters[3].ParameterType.FullName == "System.String" &&
+                                 m.Parameters[4].ParameterType.FullName == "System.Boolean" &&
+                                 m.Parameters[5].ParameterType.FullName == "System.Single");
+                        if (spriteCtor != null)
+                        {
+                            spriteEntryType = candidateSprite;
+                            RegisterType(map, SymbolKeys.Types.SpriteEntry, spriteEntryType);
+                            RegisterMethod(map, SymbolKeys.Methods.SpriteEntryCtor, spriteCtor);
+                            RegisterField(map, SymbolKeys.Fields.AssetSpritesDict, fd, isStatic: false);
+                        }
+                    }
+                }
+
+                // 17e. AudioManager (h.hX): StudioSystem field (c.cr) & SetBusVolume(BusEnum, float)
+                if (audioManagerType != null)
+                {
+                    TypeDefinition busEnumType = null;
+                    for (int i = 0; i < audioManagerType.NestedTypes.Count; i++)
+                    {
+                        if (audioManagerType.NestedTypes[i].IsEnum)
+                        {
+                            busEnumType = audioManagerType.NestedTypes[i];
+                            break;
+                        }
+                    }
+
+                    if (busEnumType != null)
+                    {
+                        MethodDefinition setBusVol = FindMethodPredicate(
+                            audioManagerType,
+                            m => !m.IsStatic &&
+                                 m.ReturnType.FullName == "System.Void" &&
+                                 m.Parameters.Count == 2 &&
+                                 m.Parameters[0].ParameterType.FullName == busEnumType.FullName &&
+                                 m.Parameters[1].ParameterType.FullName == "System.Single");
+                        RegisterMethod(map, SymbolKeys.Methods.AudioSetBusVolume, setBusVol);
+                    }
+
+                    for (int i = 0; i < audioManagerType.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = audioManagerType.Fields[i];
+                        if (fd.IsStatic) continue;
+                        if (typeByFullName.TryGetValue(fd.FieldType.FullName, out TypeDefinition fType) &&
+                            fType.IsValueType &&
+                            HasPInvokeEntryPoint(fType, "FMOD_Studio_System_GetCoreSystem"))
+                        {
+                            RegisterField(map, SymbolKeys.Fields.AudioStudioSystem, fd, isStatic: false);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 18. LocalizationManager (H.HU)
+            TypeDefinition locType = FindOuterDeclaringTypeByString(methodsByString, "Error: missing translation for ");
+            if (locType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.LocalizationManager, locType);
+
+                TypeDefinition langEnum = null;
+                TypeDefinition idEnum = null;
+                for (int i = 0; i < locType.NestedTypes.Count; i++)
+                {
+                    TypeDefinition nt = locType.NestedTypes[i];
+                    if (!nt.IsEnum) continue;
+                    if (string.Equals(nt.Name, "LanguageID", StringComparison.Ordinal))
+                    {
+                        langEnum = nt;
+                    }
+                    else if (string.Equals(nt.Name, "ID", StringComparison.Ordinal))
+                    {
+                        idEnum = nt;
+                    }
+                }
+
+                if (langEnum != null) RegisterType(map, SymbolKeys.Types.LocalizationLanguageEnum, langEnum);
+                if (idEnum != null) RegisterType(map, SymbolKeys.Types.LocalizationKeyEnum, idEnum);
+
+                if (idEnum != null)
+                {
+                    MethodDefinition getText = FindMethodPredicate(
+                        locType,
+                        m => m.IsStatic &&
+                             m.ReturnType.FullName == "System.String" &&
+                             m.Parameters.Count == 1 &&
+                             m.Parameters[0].ParameterType.FullName == idEnum.FullName);
+                    RegisterMethod(map, SymbolKeys.Methods.LocalizationGetText, getText);
+                }
+
+                if (idEnum != null && langEnum != null)
+                {
+                    MethodDefinition getTextForLang = FindMethodPredicate(
+                        locType,
+                        m => m.IsStatic &&
+                             m.ReturnType.FullName == "System.String" &&
+                             m.Parameters.Count == 2 &&
+                             m.Parameters[0].ParameterType.FullName == idEnum.FullName &&
+                             m.Parameters[1].ParameterType.FullName == langEnum.FullName);
+                    RegisterMethod(map, SymbolKeys.Methods.LocalizationGetTextForLang, getTextForLang);
+                }
+
+                if (langEnum != null)
+                {
+                    MethodDefinition setLang = FindMethodPredicate(
+                        locType,
+                        m => m.IsStatic &&
+                             m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 2 &&
+                             m.Parameters[0].ParameterType.FullName == langEnum.FullName &&
+                             m.Parameters[1].ParameterType.FullName == "System.Boolean");
+                    RegisterMethod(map, SymbolKeys.Methods.LocalizationSetLanguage, setLang);
+
+                    MethodDefinition getCurrentLang = FindMethodPredicate(
+                        locType,
+                        m => m.IsStatic &&
+                             m.Parameters.Count == 0 &&
+                             m.ReturnType.FullName == langEnum.FullName);
+                    RegisterMethod(map, SymbolKeys.Methods.LocalizationGetCurrentLanguage, getCurrentLang);
+                }
+            }
+
+            // 19. UiParser (H.HA) & UiElementBase (I.If) & UiTextLabel (L.Ll)
+            TypeDefinition uiParserType = FindOuterDeclaringTypeByString(methodsByString, "Translation Label declaration not found: ");
+            TypeDefinition uiElementBaseType = null;
+            if (uiParserType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.UiParser, uiParserType);
+
+                MethodDefinition resolveLabel = FindMethodPredicate(
+                    uiParserType,
+                    m => m.IsStatic &&
+                         m.ReturnType.FullName == "System.String" &&
+                         m.Parameters.Count == 1 &&
+                         m.Parameters[0].ParameterType.FullName == "System.String" &&
+                         ReferencesString(m, "Translation Label declaration not found: "));
+                RegisterMethod(map, SymbolKeys.Methods.UiParserResolveLabel, resolveLabel);
+
+                MethodDefinition registerWidget = FindMethodPredicate(
+                    uiParserType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 2 &&
+                         m.Parameters[0].ParameterType.FullName == "System.String" &&
+                         m.Parameters[1].ParameterType is GenericInstanceType fnGit &&
+                         fnGit.ElementType.FullName == "System.Func`2" &&
+                         fnGit.GenericArguments[0].FullName == "System.Collections.Generic.List`1<System.String>");
+                if (registerWidget != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.UiParserRegisterWidget, registerWidget);
+                    if (registerWidget.Parameters[1].ParameterType is GenericInstanceType fnGit &&
+                        typeByFullName.TryGetValue(fnGit.GenericArguments[1].FullName, out uiElementBaseType))
+                    {
+                        RegisterType(map, SymbolKeys.Types.UiElementBase, uiElementBaseType);
+                    }
+                }
+
+                // Find UiTextLabel (L.Ll) via "text" widget factory in H.HA..cctor
+                MethodDefinition uiCctor = FindMethodPredicate(uiParserType, m => m.IsConstructor && m.IsStatic && m.HasBody);
+                if (uiCctor != null)
+                {
+                    MethodDefinition textCallback = FindStringCallbackMethod(uiCctor, "text", typeByFullName);
+                    TypeDefinition labelType = FindFirstInstantiatedTypeInAssembly(textCallback, typeByFullName);
+                    if (labelType != null)
+                    {
+                        RegisterType(map, SymbolKeys.Types.UiTextLabel, labelType);
+                        MethodDefinition labelCtor = FindMethodPredicate(
+                            labelType,
+                            m => m.IsConstructor &&
+                                 !m.IsStatic &&
+                                 m.Parameters.Count == 2 &&
+                                 m.Parameters[0].ParameterType.FullName == "System.String" &&
+                                 m.Parameters[1].ParameterType.FullName == "System.Boolean");
+                        RegisterMethod(map, SymbolKeys.Methods.UiTextLabelCtor, labelCtor);
+                    }
+                }
+            }
+
+            // 20. SettingsScreen (H.Ha) & native settings widgets (o.oj Toggle, n.nx Slider, n.nI Select)
+            TypeDefinition settingsScreenType = FindOuterDeclaringTypeByString(methodsByString, "content:Settings.ui");
+            if (settingsScreenType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.SettingsScreen, settingsScreenType);
+
+                MethodDefinition getMenus = FindMethodPredicate(
+                    settingsScreenType,
+                    m => m.IsStatic &&
+                         m.Parameters.Count == 0 &&
+                         m.ReturnType.FullName == "System.Collections.Generic.List`1<System.String[]>" &&
+                         ReferencesString(m, "ManageGamepads"));
+                RegisterMethod(map, SymbolKeys.Methods.SettingsScreenGetMenus, getMenus);
+
+                MethodDefinition regAccess = FindMethodPredicate(
+                    settingsScreenType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         ReferencesString(m, "ToggleMotionSickness"));
+                RegisterMethod(map, SymbolKeys.Methods.SettingsScreenRegisterAccessibility, regAccess);
+
+                // Extract OnClose (H.Ha::B()) from BuildUi (H.Ha::a()) -> ldftn passed to new Action(this.B)
+                MethodDefinition buildUi = FindMethodPredicate(
+                    settingsScreenType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         ReferencesString(m, "content:Settings.ui"));
+                if (buildUi != null && buildUi.HasBody)
+                {
+                    var ins = buildUi.Body.Instructions;
+                    for (int i = 0; i < ins.Count; i++)
+                    {
+                        if (ins[i].OpCode == OpCodes.Ldftn && ins[i].Operand is MethodReference mr)
+                        {
+                            MethodDefinition target = ResolveMethodDefinition(mr, typeByFullName);
+                            if (target != null &&
+                                target.DeclaringType == settingsScreenType &&
+                                !target.IsStatic &&
+                                target.Parameters.Count == 0 &&
+                                target.ReturnType.FullName == "System.Void")
+                            {
+                                RegisterMethod(map, SymbolKeys.Methods.SettingsScreenOnClose, target);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // H.Ha::aPc (UiParser field)
+                if (uiParserType != null)
+                {
+                    for (int i = 0; i < settingsScreenType.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = settingsScreenType.Fields[i];
+                        if (!fd.IsStatic && string.Equals(fd.FieldType.FullName, uiParserType.FullName, StringComparison.Ordinal))
+                        {
+                            RegisterField(map, SymbolKeys.Fields.SettingsScreenUiParser, fd, isStatic: false);
+                            break;
+                        }
+                    }
+                }
+
+                // Native Toggle widget (o.oj) from "ToggleMotionSickness"
+                if (regAccess != null)
+                {
+                    MethodDefinition toggleFactory = FindStringCallbackMethod(regAccess, "ToggleMotionSickness", typeByFullName);
+                    TypeDefinition toggleType = FindFirstInstantiatedTypeInAssembly(toggleFactory, typeByFullName);
+                    if (toggleType != null)
+                    {
+                        RegisterType(map, SymbolKeys.Types.UiToggleWidget, toggleType);
+                        MethodDefinition toggleCtor = FindMethodPredicate(
+                            toggleType,
+                            m => m.IsConstructor &&
+                                 !m.IsStatic &&
+                                 m.Parameters.Count == 4 &&
+                                 m.Parameters[0].ParameterType.FullName == "System.String" &&
+                                 m.Parameters[1].ParameterType.FullName == "System.Boolean" &&
+                                 m.Parameters[2].ParameterType.FullName == "System.String" &&
+                                 m.Parameters[3].ParameterType.FullName == "System.String");
+                        RegisterMethod(map, SymbolKeys.Methods.UiToggleWidgetCtor, toggleCtor);
+
+                        for (int i = 0; i < toggleType.Fields.Count; i++)
+                        {
+                            FieldDefinition fd = toggleType.Fields[i];
+                            if (!fd.IsStatic && fd.FieldType.FullName == "System.Action`1<System.Boolean>")
+                            {
+                                RegisterField(map, SymbolKeys.Fields.UiToggleOnChanged, fd, isStatic: false);
+                                break;
+                            }
+                        }
+                    }
+
+                    // Native Select widget (n.nI) from "ToggleCompasWagonSize"
+                    MethodDefinition selectFactory = FindStringCallbackMethod(regAccess, "ToggleCompasWagonSize", typeByFullName);
+                    if (selectFactory != null && selectFactory.HasBody)
+                    {
+                        TypeDefinition selectType = null;
+                        var sins = selectFactory.Body.Instructions;
+                        for (int i = 0; i < sins.Count; i++)
+                        {
+                            if (sins[i].OpCode == OpCodes.Newobj && sins[i].Operand is MethodReference mr)
+                            {
+                                MethodDefinition cd = ResolveMethodDefinition(mr, typeByFullName);
+                                if (cd != null &&
+                                    cd.Parameters.Count == 1 &&
+                                    cd.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                                    !cd.DeclaringType.IsNested)
+                                {
+                                    selectType = cd.DeclaringType;
+                                    RegisterType(map, SymbolKeys.Types.UiSelectWidget, selectType);
+                                    RegisterMethod(map, SymbolKeys.Methods.UiSelectWidgetCtor, cd);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (selectType != null)
+                        {
+                            if (uiElementBaseType != null)
+                            {
+                                MethodDefinition addChild = FindMethodPredicate(
+                                    selectType,
+                                    m => !m.IsStatic &&
+                                         !m.IsConstructor &&
+                                         m.ReturnType.FullName == "System.Void" &&
+                                         m.Parameters.Count == 1 &&
+                                         m.Parameters[0].ParameterType.FullName == uiElementBaseType.FullName);
+                                RegisterMethod(map, SymbolKeys.Methods.UiSelectWidgetAddChild, addChild);
+                            }
+
+                            MethodDefinition getIdx = FindMethodPredicate(
+                                selectType,
+                                m => !m.IsStatic &&
+                                     !m.IsVirtual &&
+                                     !m.IsConstructor &&
+                                     !string.Equals(m.Name, "GetHashCode", StringComparison.Ordinal) &&
+                                     m.Parameters.Count == 0 &&
+                                     m.ReturnType.FullName == "System.Int32");
+                            RegisterMethod(map, SymbolKeys.Methods.UiSelectWidgetGetIndex, getIdx);
+
+                            // Find stfld for awk (OnChanged delegate field on base class m.ms)
+                            for (int i = 0; i < sins.Count; i++)
+                            {
+                                if (sins[i].OpCode == OpCodes.Stfld &&
+                                    sins[i].Operand is FieldReference fr &&
+                                    typeByFullName.TryGetValue(fr.FieldType.FullName, out TypeDefinition delType) &&
+                                    delType.BaseType != null &&
+                                    delType.BaseType.FullName == "System.MulticastDelegate")
+                                {
+                                    RegisterField(map, SymbolKeys.Fields.UiSelectOnChanged, fr, isStatic: false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Native Slider widget (n.nx) from "AudioVolume"
+                MethodDefinition regAudio = FindMethodPredicate(
+                    settingsScreenType,
+                    m => !m.IsStatic &&
+                         m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 &&
+                         ReferencesString(m, "AudioVolume"));
+                if (regAudio != null)
+                {
+                    MethodDefinition sliderFactory = FindStringCallbackMethod(regAudio, "AudioVolume", typeByFullName);
+                    if (sliderFactory != null && sliderFactory.HasBody)
+                    {
+                        var lins = sliderFactory.Body.Instructions;
+                        for (int i = 0; i < lins.Count; i++)
+                        {
+                            if (lins[i].OpCode == OpCodes.Newobj && lins[i].Operand is MethodReference mr)
+                            {
+                                MethodDefinition cd = ResolveMethodDefinition(mr, typeByFullName);
+                                if (cd != null &&
+                                    cd.Parameters.Count == 2 &&
+                                    cd.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                                    cd.Parameters[1].ParameterType.FullName == "System.Int32")
+                                {
+                                    TypeDefinition sliderType = cd.DeclaringType;
+                                    RegisterType(map, SymbolKeys.Types.UiSliderWidget, sliderType);
+                                    RegisterMethod(map, SymbolKeys.Methods.UiSliderWidgetCtor, cd);
+
+                                    for (int f = 0; f < sliderType.Fields.Count; f++)
+                                    {
+                                        FieldDefinition fd = sliderType.Fields[f];
+                                        if (!fd.IsStatic && fd.FieldType.FullName == "System.Action`1<System.Int32>")
+                                        {
+                                            RegisterField(map, SymbolKeys.Fields.UiSliderOnChanged, fd, isStatic: false);
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool ReferencesInt32(MethodDefinition method, int value)
+        {
+            if (method == null || !method.HasBody) return false;
+            var ins = method.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Ldc_I4 && ins[i].Operand is int v && v == value)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool CallsMethod(MethodDefinition caller, MethodDefinition target)
+        {
+            if (caller == null || target == null || !caller.HasBody) return false;
+            var ins = caller.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if ((ins[i].OpCode == OpCodes.Call || ins[i].OpCode == OpCodes.Callvirt) &&
+                    ins[i].Operand is MethodReference mr &&
+                    string.Equals(mr.DeclaringType.FullName, target.DeclaringType.FullName, StringComparison.Ordinal) &&
+                    string.Equals(mr.Name, target.Name, StringComparison.Ordinal) &&
+                    mr.Parameters.Count == target.Parameters.Count)
+                {
+                    bool allParamsMatch = true;
+                    for (int p = 0; p < mr.Parameters.Count; p++)
+                    {
+                        if (!string.Equals(mr.Parameters[p].ParameterType.FullName, target.Parameters[p].ParameterType.FullName, StringComparison.Ordinal))
+                        {
+                            allParamsMatch = false;
+                            break;
+                        }
+                    }
+                    if (allParamsMatch) return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasPInvokeEntryPoint(TypeDefinition type, string entryPoint)
+        {
+            if (type == null) return false;
+            for (int i = 0; i < type.Methods.Count; i++)
+            {
+                MethodDefinition m = type.Methods[i];
+                if (m.HasPInvokeInfo && m.PInvokeInfo != null &&
+                    string.Equals(m.PInvokeInfo.EntryPoint, entryPoint, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static MethodDefinition FindStringCallbackMethod(
+            MethodDefinition hostMethod,
+            string exactString,
+            Dictionary<string, TypeDefinition> typeByFullName)
+        {
+            if (hostMethod == null || !hostMethod.HasBody) return null;
+            var ins = hostMethod.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Ldstr &&
+                    ins[i].Operand is string s &&
+                    string.Equals(s, exactString, StringComparison.Ordinal))
+                {
+                    MethodDefinition cb = FindNextLdftnTarget(ins, i, typeByFullName);
+                    if (cb != null) return cb;
+                }
+            }
+            return null;
         }
 
         private static void RegisterType(SymbolMap map, string key, TypeDefinition typeDef)
