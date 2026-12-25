@@ -8,7 +8,7 @@
     <FileVersion>0.1.0.0</FileVersion>
     <Authors>TomatoKurui, OnRailed Contributors</Authors>
     <Description>Public modding API SDK for Unrailed! powered by the OnRailed framework.</Description>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageLicenseExpression>LGPL-2.1-or-later</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/TomatoKyou/OnRailed</PackageProjectUrl>
     <RepositoryUrl>https://github.com/TomatoKyou/OnRailed</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

@@ -144,4 +144,5 @@ docs/                     Internal architecture design notes (Japanese)
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+- **OnRailed framework & tools (`src/`, `tools/`, `scripts/`):** Licensed under the [GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)](LICENSE). Mods built dynamically against `OnRailed.Api.dll` may use any license you choose.
+- **Examples, templates & sample mods (`examples/`, `templates/`, `mods/`):** Licensed under the [MIT License](examples/LICENSE).

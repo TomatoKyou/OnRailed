@@ -5,7 +5,7 @@
   "name": "OnRailed Dev: 1-PC Loopback Multiplayer",
   "description": "Developer-only opt-in 127.0.0.1 TCP loopback transport for testing any OnRailed mod in 2-window single-PC multiplayer. Inactive unless ONRAILED_LOOPBACK is set.",
   "authors": ["OnRailed"],
-  "license": "MIT",
+  "license": "LGPL-2.1-or-later",
   "environment": "client",
   "usesLowLevelApi": true,
   "entrypoints": {

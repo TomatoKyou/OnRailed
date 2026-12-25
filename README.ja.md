@@ -144,4 +144,5 @@ docs/                     内部設計書・トラブルシューティングメ
 
 ## ライセンス
 
-本プロジェクトは [MIT License](LICENSE) の下で公開されています。
+- **OnRailed 本体・ツール（`src/`・`tools/`・`scripts/`）:** [GNU Lesser General Public License v2.1 以降（LGPL-2.1-or-later）](LICENSE) の下で公開されています。`OnRailed.Api.dll` を動的参照して制作する外部 Mod 側は任意のライセンスを選択できます。
+- **サンプル・テンプレート（`examples/`・`templates/`・`mods/`）:** [MIT License](examples/LICENSE) の下で公開されています。
