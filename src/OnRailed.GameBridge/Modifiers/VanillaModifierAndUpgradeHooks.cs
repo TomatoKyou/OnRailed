@@ -24,7 +24,7 @@ namespace OnRailed.GameBridge.Modifiers
     /// runtime temporary synergy modifiers, vanilla wagon visual/light/particle/HUD overlays,
     /// save sidecar v2 snapshot/restore, and Event 181/182 wagon extension replication.
     /// </summary>
-    internal static class VanillaModifierAndUpgradeHooks
+    public static class VanillaModifierAndUpgradeHooks
     {
         private static RuntimeSession _session;
         private static SymbolBindingManager _symbols;
