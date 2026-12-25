@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "onrailed_dev_loopback_mp",
+  "version": "0.1.0",
+  "name": "OnRailed Dev: 1-PC Loopback Multiplayer",
+  "description": "Developer-only opt-in 127.0.0.1 TCP loopback transport for testing any OnRailed mod in 2-window single-PC multiplayer. Inactive unless ONRAILED_LOOPBACK is set.",
+  "authors": ["OnRailed"],
+  "license": "MIT",
+  "environment": "client",
+  "usesLowLevelApi": true,
+  "entrypoints": {
+    "main": [
+      "OnRailed.Dev.LoopbackMp.LoopbackMpMod, OnRailed.Dev.LoopbackMp.dll"
+    ]
+  },
+  "depends": {
+    "onrailed": ">=0.1.0 <1.0.0",
+    "unrailed": ">=13338815"
+  }
+}

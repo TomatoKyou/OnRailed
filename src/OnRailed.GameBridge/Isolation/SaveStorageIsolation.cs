@@ -16,12 +16,29 @@ namespace OnRailed.GameBridge.Isolation
 
         private static string ResolveModdedContainerName()
         {
-            string role = OnRailed.GameBridge.Network.LocalLoopbackPhotonBridge.GetSanitizedRole();
-            if (!string.IsNullOrEmpty(role) && !string.Equals(role, "host", StringComparison.OrdinalIgnoreCase))
+            string tag = SanitizeInstanceTag(Environment.GetEnvironmentVariable("ONRAILED_INSTANCE_TAG"));
+            if (!string.IsNullOrEmpty(tag) &&
+                !string.Equals(tag, "host", StringComparison.OrdinalIgnoreCase))
             {
-                return Path.Combine("GameState", "Modded_Loopback_" + role);
+                return Path.Combine("GameState", "Modded_" + tag);
             }
             return Path.Combine("GameState", "Modded");
+        }
+
+        private static string SanitizeInstanceTag(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var chars = new char[raw.Length];
+            int len = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (char.IsLetterOrDigit(c) || c == '_' || c == '-')
+                {
+                    chars[len++] = char.ToLowerInvariant(c);
+                }
+            }
+            return len > 0 ? new string(chars, 0, len) : string.Empty;
         }
 
         internal static string ResolveActiveAllPlayersDirectory(RuntimeSession session)

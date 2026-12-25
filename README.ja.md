@@ -95,6 +95,10 @@ dotnet build MyAwesomeMod\MyAwesomeMod.csproj -c Release --source .\dist\nuget
 
 ビルド出力（`MyAwesomeMod.dll`、`onrailed.mod.json`、`assets/`）を `<Unrailed>\mods\my_awesome_mod\` へ配置すれば読み込まれます。
 
+### 1台PCマルチプレイ検証ツール (`OnRailed.Dev.LoopbackMp`)
+
+Photon Cloud を使わず 1 台の PC 上で Host / Client を並べてマルチプレイ同期を検証するための開発者専用クライアント Mod を [`tools/OnRailed.Dev.LoopbackMp/`](tools/OnRailed.Dev.LoopbackMp/README.md) に同梱しています。コア本体や個別 Mod にループバック処理を残さず、必要なときだけ導入して使えます。
+
 ### ソースからのビルド＆パッケージ生成
 
 **.NET SDK** が必要です（`Microsoft.NETFramework.ReferenceAssemblies` により `net452` をターゲットにビルドされます）。
@@ -123,6 +127,7 @@ src/
   OnRailed.Runtime/       Mod ローダー、SemVer 依存解決、EventBus、レジストリ、設定、同期
   OnRailed.GameBridge/    Harmony フック、FNA/FMOD/UI/ロビー/セーブ橋渡し、安全隔離
 tools/
+  OnRailed.Dev.LoopbackMp/  開発者向け 1台PC TCPループバック・マルチプレイ検証用 Mod＆ランチャー
   OnRailed.Installer/     外部 DLL 不要の単体 Windows インストーラー／検証ツール
   OnRailed.SymbolMapper/  アンカー駆動の難読化シンボルマッピング生成ツール
 templates/

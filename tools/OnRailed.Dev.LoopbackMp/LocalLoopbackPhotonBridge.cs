@@ -10,9 +10,9 @@ using System.Text;
 using System.Threading;
 using HarmonyLib;
 using OnRailed.Api;
-using OnRailed.GameBridge.Symbols;
+using OnRailed.Api.LowLevel;
 
-namespace OnRailed.GameBridge.Network
+namespace OnRailed.Dev.LoopbackMp
 {
     /// <summary>
     /// Opt-in developer-only localhost (127.0.0.1) TCP loopback replacement for Unrailed's native PhotonBridge (a.aP).
@@ -20,7 +20,7 @@ namespace OnRailed.GameBridge.Network
     /// Leaves normal production play 100% untouched when unset, while letting a single PC run Host + Client
     /// windows through Unrailed's full real k.kq / N.NB / LobbyGuard / GamePhotonTransportBridge pipeline.
     /// </summary>
-    internal static class LocalLoopbackPhotonBridge
+    public static class LocalLoopbackPhotonBridge
     {
         public const string EnvModeVar = "ONRAILED_LOOPBACK";
         public const string EnvPortVar = "ONRAILED_LOOPBACK_PORT";
@@ -101,11 +101,11 @@ namespace OnRailed.GameBridge.Network
 
         private static bool _initialized;
 
-        internal static bool IsEnabled => !string.IsNullOrWhiteSpace(GetRoleRaw());
+        public static bool IsEnabled => !string.IsNullOrWhiteSpace(GetRoleRaw());
 
-        internal static bool IsHostRole => string.Equals(GetSanitizedRole(), "host", StringComparison.OrdinalIgnoreCase);
+        public static bool IsHostRole => string.Equals(GetSanitizedRole(), "host", StringComparison.OrdinalIgnoreCase);
 
-        internal static string GetSanitizedRole()
+        public static string GetSanitizedRole()
         {
             string raw = GetRoleRaw();
             if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
@@ -121,7 +121,7 @@ namespace OnRailed.GameBridge.Network
             return sb.ToString();
         }
 
-        internal static string WindowTitleTag
+        public static string WindowTitleTag
         {
             get
             {
@@ -139,7 +139,7 @@ namespace OnRailed.GameBridge.Network
             catch { return null; }
         }
 
-        internal static int Install(Harmony harmony, SymbolBindingManager symbols, IModLogger logger)
+        public static int Install(Harmony harmony, ILowLevelSymbolResolver symbols, IModLogger logger)
         {
             string role = GetSanitizedRole();
             if (string.IsNullOrEmpty(role) || harmony == null || symbols == null)
@@ -154,9 +154,9 @@ namespace OnRailed.GameBridge.Network
             _localNick = _isHostRole ? "LoopbackHost" : ("Loopback_" + role);
             _localUserId = "onrailed_loopback_" + role;
 
-            Type apType = symbols.ResolveType(SymbolKeys.Types.PhotonBridge);
-            Type kqType = symbols.ResolveType(SymbolKeys.Types.PhotonTransport);
-            _aoType = symbols.ResolveType(SymbolKeys.Types.PhotonRoomInfo);
+            Type apType = symbols.TryResolveType("PhotonBridge", out Type tAp) ? tAp : symbols.GameAssembly?.GetType("a.aP", false);
+            Type kqType = symbols.TryResolveType("PhotonTransport", out Type tKq) ? tKq : symbols.GameAssembly?.GetType("k.kq", false);
+            _aoType = symbols.TryResolveType("PhotonRoomInfo", out Type tAo) ? tAo : symbols.GameAssembly?.GetType("a.aO", false);
             if (apType == null || kqType == null || _aoType == null)
             {
                 logger?.Error("LoopbackPhoton: Core Photon symbols missing; cannot install loopback transport.");
@@ -323,14 +323,17 @@ namespace OnRailed.GameBridge.Network
         private static int PatchPrefix(Harmony harmony, MethodInfo target, string prefixName, int priority)
         {
             if (target == null) return 0;
-            var hm = new HarmonyMethod(typeof(LocalLoopbackPhotonBridge), prefixName) { priority = priority };
-            return MethodLookup.TryPatch(
-                harmony,
-                target,
-                prefix: hm,
-                postfix: null,
-                _logger,
-                "LoopbackPhoton: " + target.DeclaringType.FullName + "::" + target.Name) ? 1 : 0;
+            try
+            {
+                var hm = new HarmonyMethod(typeof(LocalLoopbackPhotonBridge), prefixName) { priority = priority };
+                harmony.Patch(target, prefix: hm);
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("LoopbackPhoton: Failed patching " + target.DeclaringType.FullName + "::" + target.Name + ".", ex);
+                return 0;
+            }
         }
 
         // ---- Harmony Prefixes on k.kq & a.aP ----
@@ -1121,7 +1124,7 @@ namespace OnRailed.GameBridge.Network
             }
         }
 
-        private static void ShutdownNetworking()
+        public static void ShutdownNetworking()
         {
             _running = false;
             TcpListener listener;

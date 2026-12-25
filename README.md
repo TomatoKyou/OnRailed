@@ -95,6 +95,10 @@ dotnet build MyAwesomeMod\MyAwesomeMod.csproj -c Release --source .\dist\nuget
 
 Copy the build output (`MyAwesomeMod.dll`, `onrailed.mod.json`, and `assets/`) into `<Unrailed>\mods\my_awesome_mod\`.
 
+### Single-PC Multiplayer Testing (`OnRailed.Dev.LoopbackMp`)
+
+For testing multiplayer mods on a single PC without touching Photon Cloud, use the standalone developer-only mod under [`tools/OnRailed.Dev.LoopbackMp/`](tools/OnRailed.Dev.LoopbackMp/README.md). It routes Photon traffic over local TCP loopback (`127.0.0.1`) while keeping the core framework and gameplay mods completely clean.
+
 ### Building from Source
 
 Requires the **.NET SDK** (tested with .NET 8/9 SDK targeting `net452` via `Microsoft.NETFramework.ReferenceAssemblies`).
@@ -123,6 +127,7 @@ src/
   OnRailed.Runtime/       Mod loader, SemVer resolver, EventBus, registries, configs, sync
   OnRailed.GameBridge/    Harmony hooks, FNA/FMOD/UI/Lobby/Save bridges, safety isolation
 tools/
+  OnRailed.Dev.LoopbackMp/  Developer-only 1-PC TCP loopback multiplayer test mod & launcher
   OnRailed.Installer/     Standalone zero-dependency Windows installer/uninstaller/verifier
   OnRailed.SymbolMapper/  Anchor-based obfuscated symbol mapping generator
 templates/

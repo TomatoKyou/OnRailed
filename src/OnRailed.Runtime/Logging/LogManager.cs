@@ -33,7 +33,7 @@ namespace OnRailed.Runtime.Logging
         {
             try
             {
-                string raw = Environment.GetEnvironmentVariable("ONRAILED_LOOPBACK");
+                string raw = Environment.GetEnvironmentVariable("ONRAILED_INSTANCE_TAG");
                 if (!string.IsNullOrWhiteSpace(raw))
                 {
                     var sb = new StringBuilder(raw.Length);
@@ -47,7 +47,7 @@ namespace OnRailed.Runtime.Logging
                     }
                     if (sb.Length > 0)
                     {
-                        return "latest-loopback-" + sb.ToString() + ".log";
+                        return "latest-" + sb.ToString() + ".log";
                     }
                 }
             }

@@ -194,15 +194,6 @@ namespace OnRailed.GameBridge.Events
 
         private static void OnGameInitializePostfix(object __instance)
         {
-            if (OnRailed.GameBridge.Network.LocalLoopbackPhotonBridge.IsEnabled && __instance is Game g && g.Window != null)
-            {
-                string tag = OnRailed.GameBridge.Network.LocalLoopbackPhotonBridge.WindowTitleTag;
-                if (!string.IsNullOrEmpty(tag) && (g.Window.Title == null || !g.Window.Title.Contains(tag)))
-                {
-                    g.Window.Title = (g.Window.Title ?? "Unrailed!") + tag;
-                }
-            }
-
             if (_eventBus == null || !_eventBus.HasSubscribers<GameInitializedEvent>())
             {
                 return;

@@ -12,6 +12,7 @@ using OnRailed.Api.Events;
 using OnRailed.Api.LowLevel;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
+using OnRailed.Dev.LoopbackMp;
 using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.LowLevel;
 using OnRailed.GameBridge.Modifiers;
@@ -1159,8 +1160,10 @@ namespace OnRailed.NetSim.Tests
                 {
                     session = CreateSimulatedSession(tempDir, null);
                     SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
+                    var llSymbols = new LowLevelSymbolService(session, symbols, unrailedPc, pcBytes, logger: null);
+                    ILowLevelSymbolResolver scopedSymbols = llSymbols.CreateScopedResolver("onrailed_dev_loopback_mp");
 
-                    int patched = LocalLoopbackPhotonBridge.Install(harmony, symbols, logger: null);
+                    int patched = LocalLoopbackPhotonBridge.Install(harmony, scopedSymbols, logger: null);
                     Assert(patched >= 22, "Expected >= 22 LocalLoopbackPhotonBridge patches on a.aP & k.kq, got " + patched);
 
                     // Exercise a.aP singleton through patched methods: create room, inspect a.aO and a.an, then leave
@@ -1191,6 +1194,7 @@ namespace OnRailed.NetSim.Tests
                 }
                 finally
                 {
+                    LocalLoopbackPhotonBridge.ShutdownNetworking();
                     harmony.UnpatchSelf();
                     AppDomain.CurrentDomain.AssemblyResolve -= resolver;
                 }
