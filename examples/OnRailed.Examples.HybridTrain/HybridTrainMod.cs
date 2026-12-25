@@ -21,9 +21,11 @@ namespace OnRailed.Examples.HybridTrain
         public static readonly ResourceId AutoCoolerModuleId = new ResourceId(ModId, "auto_cooler");
         public static readonly ResourceId CoolerModelId = new ResourceId("unrailed", "tank_wagon_1");
         public static readonly ResourceId PingSoundId = new ResourceId(ModId, "omni_ping");
+        internal static IModLogger Logger;
 
         public void OnInitialize(IModContext context)
         {
+            Logger = context.Logger;
             // 1. Register custom hybrid wagon exercising Families 1-7
             WagonDefinition omniDef = new WagonDefinition.Builder(OmniModelId, () => new HybridOmniWagonBehavior())
                 .WithFootprint(1.6f, 0.9f)
@@ -143,8 +145,9 @@ namespace OnRailed.Examples.HybridTrain
     {
         private readonly ISyncedProperty<int> _charge;
         private readonly ISyncedProperty<float> _tank;
-        private float _cycleTimer;
         private float _spinAngle;
+        private float _elapsed;
+        private float _lastInteractLogTime = -10f;
 
         public HybridOmniWagonBehavior()
         {
@@ -156,118 +159,36 @@ namespace OnRailed.Examples.HybridTrain
         {
             self.LightRadius = 4.5f;
             self.LightIntensity = 1.0f;
-            self.SetParticleEmitter(ParticlePreset.Steam, true, new Float3(0f, 0f, 1.1f), new Float3(0.35f, 0.35f, 0.35f));
-            self.SetProgressIndicator(0f);
-            if (train != null && train.Locomotive != null)
-            {
-                train.Locomotive.CoolDown(1.0f);
-            }
+            self.SetFloatingText("OMNI", new Float3(0f, 0f, 2.2f), ColorRgba.White);
         }
 
         public override void OnTick(IWagonInstance self, IWorldContext world, GameTick tick)
         {
+            _elapsed += tick.DeltaSeconds;
             _spinAngle += tick.DeltaSeconds * 2.0f;
-            _cycleTimer += tick.DeltaSeconds;
-
-            // Family 1: Train/locomotive control & cooling
-            ITrain train = self.Train;
-            if (train != null && train.TotalOverheatRatio > 0.6f && _tank.Value >= 0.25f)
-            {
-                train.CoolAll(2.5f);
-                _tank.Value = Math.Max(0f, _tank.Value - 0.25f);
-                self.EmitSteamBurst();
-                self.PlayVanillaSound("sfx_train_cool");
-            }
-
-            if (_cycleTimer < 1.0f) return;
-            _cycleTimer = 0f;
-
-            // Family 3: Progress/tank/charge synced state & 3D HUD feedback
-            int nextCharge = Math.Min(100, _charge.Value + 5);
-            _charge.Value = nextCharge;
-            self.SetProgressIndicator(nextCharge / 100f);
-            self.SetFloatingText("CHG " + nextCharge + "%", new Float3(0f, 0f, 2.2f), ColorRgba.White);
-
-            // Family 4: Tile query, resource mining, snow clearing & rail placement
-            IReadOnlyList<ITileInfo> tiles = world.QueryTilesAroundWagon(self, 2.5f);
-            for (int i = 0; i < tiles.Count; i++)
-            {
-                ITileInfo tile = tiles[i];
-                if (tile.SnowDepth > 0f)
-                {
-                    world.ClearSnowAt(tile.Coord);
-                }
-                if (tile.Kind == TileKind.Tree || tile.Kind == TileKind.Rock)
-                {
-                    world.DamageResourceTile(tile.Coord, 1);
-                    break;
-                }
-            }
-
-            // Family 5: Query drops, vacuum into storage & pull entities
-            world.AttractDroppedItemsToWagon(self.WorldPosition, 3.5f, self, 2);
-            IReadOnlyList<IWorldEntity> nearbyAnimals = world.QueryAnimalsInRadius(self.WorldPosition, 4.0f);
-            if (nearbyAnimals.Count > 0)
-            {
-                _tank.Value = Math.Min(1.0f, _tank.Value + 0.05f);
-            }
-
-            // Family 2: Auto-transfer wood/iron to adjacent wagons
-            if (self.GetStoredItemCount(VanillaContentIds.Wood) > 0)
-            {
-                self.TryPushItemToNeighbors(VanillaContentIds.Wood, 1, 1);
-            }
-            if (self.GetStoredItemCount(VanillaContentIds.Iron) > 0)
-            {
-                self.TryPushItemToNeighbors(VanillaContentIds.Iron, 1, 1);
-            }
-
-            // Family 6: Temporary neighbor synergy modifier (CraftSpeed +20% for 2s)
-            IReadOnlyList<IWagonInstance> neighbors = self.GetNeighborsWithinDistance(1);
-            for (int i = 0; i < neighbors.Count; i++)
-            {
-                neighbors[i].ApplyTemporaryModifier(WagonStat.CraftSpeed, ModifierOp.PercentAdd, 0.20f, 2.0f);
-            }
-
-            // Family 4 + 5: When fully charged, discharge arc-ejected track & mini blast
-            if (nextCharge >= 100)
-            {
-                _charge.Value = 0;
-                if (train != null)
-                {
-                    TileCoord ahead = world.WorldToTile(new Float3(self.WorldPosition.X + 2f, self.WorldPosition.Y, 0f));
-                    world.TryPlaceRail(ahead, train);
-                }
-                world.EjectItemArc(VanillaContentIds.Track, self.WorldPosition, new Float3(self.WorldPosition.X, self.WorldPosition.Y + 2f, 0f));
-                world.TriggerExplosion(self.WorldPosition, 1.5f, breakResources: false, damageEntities: false);
-                self.PlayModSound(HybridTrainMod.PingSoundId, 0.6f);
-            }
         }
 
         public override bool CanPlayerInteract(IWagonInstance self, IPlayer player, IItemStack handItem)
         {
-            return player != null && (!handItem.IsEmpty || _charge.Value >= 20);
+            return player != null && !handItem.IsEmpty;
         }
 
         public override void OnPlayerInteract(IWagonInstance self, IPlayer player, IItemStack handItem)
         {
             if (player == null) return;
-            if (handItem.IsWaterBucket && handItem.IsWaterBucketFilled)
+
+            Float3 wp = self.WorldPosition;
+            Float3 pp = player.WorldPosition;
+            float dx = wp.X - pp.X;
+            float dy = wp.Y - pp.Y;
+            float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+
+            if (_elapsed - _lastInteractLogTime >= 1.0f)
             {
-                handItem.TrySetWaterBucketFilled(false);
-                _tank.Value = 1.0f;
-                self.Extinguish();
-                player.ShowSpeechIcon("Bucket", 1.5f);
-            }
-            else if (!handItem.IsEmpty)
-            {
-                player.TryTransferHeldToWagon(self, 1);
-            }
-            else if (_charge.Value >= 20)
-            {
-                _charge.Value -= 20;
-                self.TryStoreNewItem(VanillaContentIds.Track, 1);
-                player.TryTransferFromWagonToHand(self, VanillaContentIds.Track, 1);
+                _lastInteractLogTime = _elapsed;
+                HybridTrainMod.Logger?.Info(
+                    "OmniWagon.OnPlayerInteract fired (dist=" + dist.ToString("F2") +
+                    ", heldEmpty=" + handItem.IsEmpty + ", heldItem=" + handItem.ItemId + ").");
             }
         }
 
@@ -278,8 +199,7 @@ namespace OnRailed.Examples.HybridTrain
 
         public override void OnRenderParts(IWagonInstance self, IModelRenderer renderer)
         {
-            // Family 7: Dynamic tinted rotating submesh
-            ColorRgba tint = _tank.Value < 0.3f ? new ColorRgba(255, 115, 76, 255) : new ColorRgba(102, 230, 255, 255);
+            ColorRgba tint = new ColorRgba(102, 230, 255, 255);
             renderer.DrawModelTinted(
                 HybridTrainMod.OmniModelId,
                 new Float3(0f, 0f, 0.95f),
@@ -290,8 +210,6 @@ namespace OnRailed.Examples.HybridTrain
 
         public override void OnRemoved(IWagonInstance self)
         {
-            self.SetParticleEmitter(ParticlePreset.Steam, false, Float3.Zero, Float3.One);
-            self.ClearProgressIndicator();
             self.ClearFloatingText();
         }
     }
