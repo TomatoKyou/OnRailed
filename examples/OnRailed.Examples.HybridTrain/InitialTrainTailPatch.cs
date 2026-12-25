@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using OnRailed.Api;
 using OnRailed.Api.LowLevel;
@@ -196,21 +197,26 @@ namespace OnRailed.Examples.HybridTrain
                     return;
                 }
 
-                // 2. Exclude Tutorial & menu/credits background trains
+                // 2. Exclude Tutorial & menu/credits background trains.
+                // Note: SetupStandard/SetupEndless may run before train is attached to its parent (DCW == null),
+                // so when parentMode is null we inspect the call stack to exclude Tutorial mode.
                 object parentMode = ReadObjectMember(_spatialParentMember, train);
-                if (parentMode == null)
+                if (parentMode != null)
                 {
-                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (parentMode/DCW is null, memberFound=" + (_spatialParentMember != null) + ").");
-                    return;
+                    if (_tutorialModeType != null && _tutorialModeType.IsInstanceOfType(parentMode))
+                    {
+                        _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (Tutorial mode via parentMode).");
+                        return;
+                    }
+                    if (!IsTrainRegisteredInActiveWorld(parentMode, train, out string worldDiag))
+                    {
+                        _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (not registered in active TrainSystem; parent=" + parentMode.GetType().FullName + ", " + worldDiag + ").");
+                        return;
+                    }
                 }
-                if (_tutorialModeType != null && _tutorialModeType.IsInstanceOfType(parentMode))
+                else if (IsCalledFromTutorial())
                 {
-                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (Tutorial mode).");
-                    return;
-                }
-                if (!IsTrainRegisteredInActiveWorld(parentMode, train, out string worldDiag))
-                {
-                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (not registered in active TrainSystem; parent=" + parentMode.GetType().FullName + ", " + worldDiag + ").");
+                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (Tutorial mode via call stack).");
                     return;
                 }
 
@@ -248,6 +254,29 @@ namespace OnRailed.Examples.HybridTrain
             {
                 _logger?.Error("InitialTrainTailPatch[" + trigger + "]: Failed appending omni_wagon to initial train.", ex);
             }
+        }
+
+        private static bool IsCalledFromTutorial()
+        {
+            if (_tutorialModeType == null) return false;
+            try
+            {
+                StackTrace st = new StackTrace(false);
+                int count = st.FrameCount;
+                for (int i = 0; i < count; i++)
+                {
+                    MethodBase m = st.GetFrame(i)?.GetMethod();
+                    Type dt = m?.DeclaringType;
+                    if (dt != null && _tutorialModeType.IsAssignableFrom(dt))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         private static bool IsTrainRegisteredInActiveWorld(object parentMode, object train, out string diagnostic)
