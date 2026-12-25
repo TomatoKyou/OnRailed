@@ -5,7 +5,10 @@ using System.Reflection;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using OnRailed.Api;
+using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.GameBridge.Entities;
+using OnRailed.GameBridge.Modifiers;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 using OnRailed.Runtime.Events;
@@ -25,6 +28,10 @@ namespace OnRailed.GameBridge.Events
         private static MethodInfo _versionDisplayMethod;
         private static Type _biomeEnumType;
         private static long _tickCount;
+        private static readonly Dictionary<ResourceId, BiomeBehavior> ActiveBiomeBehaviors =
+            new Dictionary<ResourceId, BiomeBehavior>();
+        private static readonly List<GameModeBehavior> ActiveGameModeBehaviors =
+            new List<GameModeBehavior>();
 
         internal static int Install(Harmony harmony, RuntimeSession session, SymbolBindingManager symbols, IModLogger logger)
         {
@@ -217,13 +224,27 @@ namespace OnRailed.GameBridge.Events
             long tick = ++_tickCount;
             _session?.Multiplayer.PumpPendingEvents();
 
+            TimeSpan total = __0 != null ? __0.TotalGameTime : TimeSpan.Zero;
+            TimeSpan elapsed = __0 != null ? __0.ElapsedGameTime : TimeSpan.Zero;
+
+            VanillaModifierAndUpgradeHooks.OnFrameTick();
+            EnsureBehaviorsInitialized();
+            if (ActiveGameModeBehaviors.Count > 0)
+            {
+                var world = GameWorldContextWrapper.Current();
+                var gt = new GameTick(tick, (float)elapsed.TotalSeconds, (float)total.TotalSeconds);
+                for (int i = 0; i < ActiveGameModeBehaviors.Count; i++)
+                {
+                    try { ActiveGameModeBehaviors[i].OnTick(world, gt); }
+                    catch (Exception ex) { _logger?.Warn("GameModeBehavior.OnTick failed: " + ex.Message); }
+                }
+            }
+
             if (_eventBus == null || !_eventBus.HasSubscribers<GameTickEvent>())
             {
                 return;
             }
 
-            TimeSpan total = __0 != null ? __0.TotalGameTime : TimeSpan.Zero;
-            TimeSpan elapsed = __0 != null ? __0.ElapsedGameTime : TimeSpan.Zero;
             _eventBus.Publish(new GameTickEvent(total, elapsed, tick));
         }
 
@@ -254,7 +275,27 @@ namespace OnRailed.GameBridge.Events
 
         private static bool OnSetGameOverPrefix(object __instance, bool __0)
         {
-            if (!__0 || _eventBus == null || !_eventBus.HasSubscribers<GameOverCheckingEvent>())
+            if (!__0) return true;
+
+            EnsureBehaviorsInitialized();
+            if (ActiveGameModeBehaviors.Count > 0)
+            {
+                var train = __instance != null ? GameTrainWrapper.Wrap(__instance) : null;
+                var world = GameWorldContextWrapper.Current();
+                for (int i = 0; i < ActiveGameModeBehaviors.Count; i++)
+                {
+                    try
+                    {
+                        if (ActiveGameModeBehaviors[i].ShouldPreventGameOver(train, world))
+                        {
+                            return false;
+                        }
+                    }
+                    catch (Exception ex) { _logger?.Warn("GameModeBehavior.ShouldPreventGameOver failed: " + ex.Message); }
+                }
+            }
+
+            if (_eventBus == null || !_eventBus.HasSubscribers<GameOverCheckingEvent>())
             {
                 return true;
             }
@@ -266,7 +307,7 @@ namespace OnRailed.GameBridge.Events
 
         private static void OnStatisticsRecordPrefix(object __1, float __3)
         {
-            if (_eventBus == null || __1 == null || !_eventBus.HasSubscribers<StationReachedEvent>())
+            if (__1 == null)
             {
                 return;
             }
@@ -300,7 +341,21 @@ namespace OnRailed.GameBridge.Events
                     return;
             }
 
-            _eventBus.Publish(new StationReachedEvent(statId, modeHint, __3));
+            EnsureBehaviorsInitialized();
+            if (ActiveGameModeBehaviors.Count > 0)
+            {
+                var world = GameWorldContextWrapper.Current();
+                for (int i = 0; i < ActiveGameModeBehaviors.Count; i++)
+                {
+                    try { ActiveGameModeBehaviors[i].OnStationReached(world, __3); }
+                    catch (Exception ex) { _logger?.Warn("GameModeBehavior.OnStationReached failed: " + ex.Message); }
+                }
+            }
+
+            if (_eventBus != null && _eventBus.HasSubscribers<StationReachedEvent>())
+            {
+                _eventBus.Publish(new StationReachedEvent(statId, modeHint, __3));
+            }
         }
 
         private static void OnShopGeneratePostfix(object __instance, object __1, object __result)
@@ -364,9 +419,17 @@ namespace OnRailed.GameBridge.Events
 
             if (changed && mutable.Count > 0)
             {
+                Type underlying = Enum.GetUnderlyingType(_biomeEnumType);
+                long minVal = underlying == typeof(byte) ? 0L : (underlying == typeof(sbyte) ? sbyte.MinValue : (underlying == typeof(ushort) ? 0L : (underlying == typeof(short) ? short.MinValue : int.MinValue)));
+                long maxVal = underlying == typeof(byte) ? byte.MaxValue : (underlying == typeof(sbyte) ? sbyte.MaxValue : (underlying == typeof(ushort) ? ushort.MaxValue : (underlying == typeof(short) ? short.MaxValue : int.MaxValue)));
                 rawList.Clear();
                 for (int i = 0; i < mutable.Count; i++)
                 {
+                    if (mutable[i] < minVal || mutable[i] > maxVal)
+                    {
+                        _logger?.Warn("GameEventHooks: Ignored out-of-range biome ID " + mutable[i] + " for " + _biomeEnumType.FullName + ".");
+                        continue;
+                    }
                     rawList.Add(Enum.ToObject(_biomeEnumType, mutable[i]));
                 }
             }
@@ -374,13 +437,59 @@ namespace OnRailed.GameBridge.Events
 
         private static void OnChunkCtorPostfix(object __instance, int __0, int __1, bool __2, object __3)
         {
+            int biomeId = SafeToInt32(__3, -1);
+
+            EnsureBehaviorsInitialized();
+            if (_session != null && ActiveBiomeBehaviors.Count > 0 && biomeId >= 0)
+            {
+                IReadOnlyDictionary<int, ResourceId> biomeMap = _session.IdMapping.SnapshotBiomeIdToResource();
+                if (biomeMap.TryGetValue(biomeId, out ResourceId resId) &&
+                    ActiveBiomeBehaviors.TryGetValue(resId, out BiomeBehavior bb))
+                {
+                    try { bb.OnChunkGenerated(GameWorldContextWrapper.Current(), __0, __1, __2); }
+                    catch (Exception ex) { _logger?.Warn("BiomeBehavior.OnChunkGenerated failed for '" + resId + "': " + ex.Message); }
+                }
+            }
+
             if (_eventBus == null || !_eventBus.HasSubscribers<ChunkGeneratingEvent>())
             {
                 return;
             }
 
-            int biomeId = SafeToInt32(__3, -1);
             _eventBus.Publish(new ChunkGeneratingEvent(__0, __1, __2, biomeId, __instance));
+        }
+
+        internal static void ResetSessionBehaviors()
+        {
+            _behaviorsInitialized = false;
+            ActiveBiomeBehaviors.Clear();
+            ActiveGameModeBehaviors.Clear();
+        }
+
+        private static bool _behaviorsInitialized;
+        private static void EnsureBehaviorsInitialized()
+        {
+            if (_behaviorsInitialized || _session == null || !_session.Registries.IsFrozen) return;
+            _behaviorsInitialized = true;
+            foreach (KeyValuePair<ResourceId, BiomeDefinition> kvp in _session.Registries.Biomes.Entries)
+            {
+                if (kvp.Value.BehaviorFactory != null)
+                {
+                    try { ActiveBiomeBehaviors[kvp.Key] = kvp.Value.BehaviorFactory(); }
+                    catch (Exception ex) { _logger?.Warn("BiomeBehavior factory failed for '" + kvp.Key + "': " + ex.Message); }
+                }
+            }
+            if (_session.Registries.GameModes.Count > 0)
+            {
+                foreach (KeyValuePair<ResourceId, GameModeDefinition> kvp in _session.Registries.GameModes.Entries)
+                {
+                    if (kvp.Value.BehaviorFactory != null)
+                    {
+                        try { ActiveGameModeBehaviors.Add(kvp.Value.BehaviorFactory()); }
+                        catch (Exception ex) { _logger?.Warn("GameModeBehavior factory failed for '" + kvp.Key + "': " + ex.Message); }
+                    }
+                }
+            }
         }
 
         private static void OnLoadUiJsonPostfix(string __0, ref string __result)

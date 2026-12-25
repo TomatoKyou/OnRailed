@@ -8,6 +8,7 @@ using OnRailed.Api;
 using OnRailed.Api.Config;
 using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.Api.Modifiers;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
 using OnRailed.Runtime.Assets;
@@ -18,6 +19,7 @@ using OnRailed.Runtime.Loader;
 using OnRailed.Runtime.Localization;
 using OnRailed.Runtime.Logging;
 using OnRailed.Runtime.Manifest;
+using OnRailed.Runtime.Modifiers;
 using OnRailed.Runtime.Network;
 using OnRailed.Runtime.Persistence;
 using OnRailed.Runtime.Registries;
@@ -61,6 +63,11 @@ namespace OnRailed.Runtime.Tests
             Run("ShelfAtlasPacker deterministic padded packing, multi-page & oversized", TestShelfAtlasPacker);
             Run("LocalizationManager BCP-47/Unrailed locale sync & ModAssetCatalog scan", TestLocalizationAndAssetCatalog);
             Run("ModConfigUiGenerator native Settings.ui JSON DSL generation", TestModConfigUiGenerator);
+            Run("VanillaTrainModifierStore 5-stage pipeline, conflict warn & BoxWagon alias", TestModifierPipeline);
+            Run("M5 immediate validation, Freeze, client rejection & rollback", TestM5ImmediateValidation);
+            Run("DefineSynced<T> auto-probing, 14-prop cap & virtual HH byte allocation", TestSyncedProbeAndVirtualBytes);
+            Run("GameplaySchemaHasher sensitivity to modifiers, Lv.4+ tiers & modules", TestGameplaySchemaHasherM5);
+            Run("SaveSidecarMetadata v2 round-trip, v1 compat & missing module rejection", TestSaveSidecarV2AndCompat);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -1235,6 +1242,271 @@ namespace OnRailed.Runtime.Tests
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        private sealed class ProbeWagonBehavior : WagonBehavior
+        {
+            public readonly ISyncedProperty<int> Charge;
+            public readonly ISyncedProperty<float> Tank;
+            public ProbeWagonBehavior()
+            {
+                Charge = DefineSynced<int>("charge", 10);
+                Tank = DefineSynced<float>("tank", 0.5f);
+            }
+        }
+
+        private sealed class TooManyPropsBehavior : WagonBehavior
+        {
+            public TooManyPropsBehavior()
+            {
+                for (int i = 0; i < 15; i++) DefineSynced<int>("p" + i, i);
+            }
+        }
+
+        private sealed class ProbeModuleBehavior : WagonModuleBehavior
+        {
+            public readonly ISyncedProperty<float> Coolant;
+            public ProbeModuleBehavior()
+            {
+                Coolant = DefineSynced<float>("coolant", 100f);
+            }
+        }
+
+        private sealed class DummyShopModifier : ShopOfferModifier { }
+
+        private static void TestModifierPipeline()
+        {
+            var store = new VanillaTrainModifierStore();
+            // Register in reverse order to prove load-order independence & tie-breaking
+            store.RegisterWagonModifier("mod_z", ModEnvironment.Both, VanillaContentIds.BoxWagon, null, WagonStat.StorageCapacity, ModifierOp.BaseOverride, 10f, EventPriority.Normal);
+            store.RegisterWagonModifier("mod_a", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.BaseOverride, 12f, EventPriority.Normal);
+            store.RegisterWagonModifier("mod_b", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.FlatAdd, 3f, EventPriority.Normal);
+            store.RegisterWagonModifier("mod_c", ModEnvironment.Both, VanillaContentIds.AnyWagon, null, WagonStat.StorageCapacity, ModifierOp.PercentAdd, 0.2f, EventPriority.Normal);
+            store.RegisterWagonModifier("mod_d", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.PercentAdd, 0.3f, EventPriority.Normal);
+            store.RegisterWagonModifier("mod_e", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.Multiply, 2.0f, EventPriority.Normal);
+            store.RegisterWagonModifier("mod_f", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.Clamp, 40f, EventPriority.Normal);
+            store.Freeze();
+
+            // Stage 1: BaseOverride tie-break -> mod_a (Ordinal < mod_z) = 12
+            // Stage 2: FlatAdd -> 12 + 3 = 15
+            // Stage 3: PercentAdd -> 15 * (1 + 0.2 + 0.3) = 22.5
+            // Stage 4: Multiply -> 22.5 * 2 = 45
+            // Stage 5: Clamp -> min(45, 40) = 40
+            float result = store.EvaluateWagonStat(VanillaContentIds.BoxWagon, 1, WagonStat.StorageCapacity, 3f);
+            Assert(Math.Abs(result - 40f) < 0.001f, "Expected deterministic 5-stage result 40, got " + result);
+
+            // High priority BaseOverride beats mod_a
+            var store2 = new VanillaTrainModifierStore();
+            store2.RegisterWagonModifier("mod_a", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.BaseOverride, 12f, EventPriority.Normal);
+            store2.RegisterWagonModifier("mod_z", ModEnvironment.Both, VanillaContentIds.StorageWagon, null, WagonStat.StorageCapacity, ModifierOp.BaseOverride, 7f, EventPriority.High);
+            store2.Freeze();
+            float r2 = store2.EvaluateWagonStat(VanillaContentIds.StorageWagon, 1, WagonStat.StorageCapacity, 3f);
+            Assert(Math.Abs(r2 - 7f) < 0.001f, "Expected High priority BaseOverride 7, got " + r2);
+
+            // Runtime BaseOverride beats static Normal, and higher cumulative tier BaseOverride beats lower tier
+            var tiers = new List<WagonStatModifierSpec>
+            {
+                new WagonStatModifierSpec(WagonStat.StorageCapacity, ModifierOp.BaseOverride, 15f), // Lv.4
+                new WagonStatModifierSpec(WagonStat.StorageCapacity, ModifierOp.BaseOverride, 25f)  // Lv.5
+            };
+            float rTier = store2.EvaluateWagonStat(VanillaContentIds.StorageWagon, 5, WagonStat.StorageCapacity, 3f, tiers);
+            Assert(Math.Abs(rTier - 25f) < 0.001f, "Expected Lv.5 tier BaseOverride 25 to beat Lv.4 15 and static Normal 12, got " + rTier);
+
+            var runtime = new List<RuntimeModifierEntry>
+            {
+                new RuntimeModifierEntry(1, (int)WagonStat.StorageCapacity, ModifierOp.BaseOverride, 33f, 5f, false)
+            };
+            float rRuntime = store2.EvaluateWagonStat(VanillaContentIds.StorageWagon, 5, WagonStat.StorageCapacity, 3f, tiers, runtime);
+            Assert(Math.Abs(rRuntime - 33f) < 0.001f, "Expected runtime BaseOverride 33 to beat tier/static overrides, got " + rRuntime);
+        }
+
+        private static void TestM5ImmediateValidation()
+        {
+            var container = new ModRegistryContainer();
+            var clientMod = container.CreateScopedRegistries("ui_only", ModEnvironment.Client);
+            var bothMod = container.CreateScopedRegistries("core_mod", ModEnvironment.Both);
+
+            AssertThrows<InvalidOperationException>(() =>
+                clientMod.Modifiers.RegisterLocomotiveModifier(VanillaContentIds.SteamEngine, LocomotiveStat.SpeedCurveBase, ModifierOp.FlatAdd, 1f),
+                "Client mod must be rejected from Modifiers.");
+            AssertThrows<InvalidOperationException>(() =>
+                clientMod.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 4, new UpgradeTierDefinition.Builder(5).Build()),
+                "Client mod must be rejected from Upgrades.RegisterTier.");
+            AssertThrows<ArgumentOutOfRangeException>(() =>
+                bothMod.Modifiers.RegisterWagonModifier(VanillaContentIds.StorageWagon, WagonStat.StorageCapacity, ModifierOp.FlatAdd, float.NaN),
+                "NaN modifier value must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() =>
+                bothMod.Modifiers.RegisterWagonModifier(VanillaContentIds.StorageWagon, WagonStat.StorageCapacity, ModifierOp.Multiply, -1f),
+                "Negative Multiply modifier must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() =>
+                bothMod.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 3, new UpgradeTierDefinition.Builder(3).Build()),
+                "Tier < 4 must throw ArgumentOutOfRangeException.");
+            AssertThrows<ArgumentNullException>(() =>
+                bothMod.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 4, null),
+                "Null tier must throw ArgumentNullException.");
+            AssertThrows<ArgumentNullException>(() =>
+                bothMod.Upgrades.RegisterShopOfferModifier(null),
+                "Null ShopOfferModifier must throw ArgumentNullException.");
+
+            bothMod.Modifiers.RegisterWagonModifier(VanillaContentIds.StorageWagon, WagonStat.StorageCapacity, ModifierOp.FlatAdd, 5f);
+            bothMod.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 4, new UpgradeTierDefinition.Builder(6).Build());
+            bothMod.Upgrades.RegisterShopOfferModifier(new DummyShopModifier());
+            container.UnregisterAllForMod("core_mod");
+            Assert(container.Modifiers.WagonRules.Count == 0 && container.Upgrades.Tiers.Count == 0 && container.Upgrades.ShopModifiers.Count == 0,
+                "Rollback must remove all registered modifiers, tiers, and shop modifiers.");
+
+            container.Freeze();
+            AssertThrows<InvalidOperationException>(() =>
+                bothMod.Modifiers.RegisterWagonModifier(VanillaContentIds.StorageWagon, WagonStat.StorageCapacity, ModifierOp.FlatAdd, 1f),
+                "Post-Freeze modifier registration must throw.");
+            AssertThrows<InvalidOperationException>(() =>
+                bothMod.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 4, new UpgradeTierDefinition.Builder(5).Build()),
+                "Post-Freeze tier registration must throw.");
+        }
+
+        private static void TestSyncedProbeAndVirtualBytes()
+        {
+            WagonDefinition wd = new WagonDefinition.Builder(new ResourceId("m5", "m_omni"), () => new ProbeWagonBehavior()).Build();
+            Assert(wd.SyncedProperties.Count == 2 && wd.SyncedProperties[0].Key == "charge" && wd.SyncedProperties[1].Key == "tank",
+                "WagonBehavior DefineSynced<T> auto-probe failed.");
+
+            WagonModuleDefinition md = new WagonModuleDefinition.Builder(new ResourceId("m5", "m_cooler"), () => new ProbeModuleBehavior()).Build();
+            Assert(md.SyncedProperties.Count == 1 && md.SyncedProperties[0].Key == "coolant",
+                "WagonModuleBehavior DefineSynced<T> auto-probe failed.");
+
+            AssertThrows<InvalidOperationException>(() =>
+                new WagonDefinition.Builder(new ResourceId("m5", "m_too_many"), () => new TooManyPropsBehavior()).Build(),
+                "Exceeding 14 synced properties must throw.");
+
+            var reg = new ModRegistryContainer();
+            var scoped = reg.CreateScopedRegistries("m5", ModEnvironment.Both);
+            scoped.Wagons.Register(new ResourceId("m5", "omni"), wd);
+            scoped.WagonModules.Register(new ResourceId("m5", "cooler"), md);
+            reg.Freeze();
+
+            var map = new SessionIdMapping();
+            map.InitializeDefaults(reg);
+            Assert(map.TryGetVirtualWagonByte(new ResourceId("m5", "omni"), out byte wb) && wb >= 32 && wb <= 191,
+                "Virtual wagon byte out of [32, 191].");
+            Assert(map.TryGetVirtualModuleByte(new ResourceId("m5", "cooler"), out byte mb) && mb >= 192 && mb <= 254,
+                "Virtual module byte out of [192, 254].");
+        }
+
+        private static void TestGameplaySchemaHasherM5()
+        {
+            string ComputeHash(bool includeMod, bool includeTier, bool includeModule)
+            {
+                var reg = new ModRegistryContainer();
+                var scoped = reg.CreateScopedRegistries("m5", ModEnvironment.Both);
+                if (includeMod)
+                {
+                    scoped.Modifiers.RegisterWagonModifier(VanillaContentIds.StorageWagon, WagonStat.StorageCapacity, ModifierOp.FlatAdd, 2f);
+                }
+                if (includeTier)
+                {
+                    scoped.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 4, new UpgradeTierDefinition.Builder(5).Build());
+                }
+                if (includeModule)
+                {
+                    scoped.WagonModules.Register(
+                        new ResourceId("m5", "cooler"),
+                        new WagonModuleDefinition.Builder(new ResourceId("m5", "m_cooler"), () => new ProbeModuleBehavior()).Build());
+                }
+                reg.Freeze();
+                return GameplaySchemaHasher.ComputeHex(reg, new List<DiscoveredMod>(), new HashSet<string>());
+            }
+
+            string hBase = ComputeHash(false, false, false);
+            string hMod = ComputeHash(true, false, false);
+            string hTier = ComputeHash(false, true, false);
+            string hModule = ComputeHash(false, false, true);
+            Assert(hBase != hMod && hBase != hTier && hBase != hModule,
+                "GameplaySchemaHash must change when modifiers, Lv.4+ tiers, or modules change.");
+        }
+
+        private static void TestSaveSidecarV2AndCompat()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_savev2_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 1. V1 backward compat
+                string v1Path = Path.Combine(tempDir, "legacy.sav.onrailed.json");
+                File.WriteAllText(v1Path, "{\"schemaVersion\":1,\"onRailedVersion\":\"0.1.0\",\"gameBuildId\":\"13338815\",\"mods\":[],\"entityTypeMap\":{},\"biomeIdMap\":{}}");
+                SaveSidecarMetadata loadedV1 = SaveSidecarMetadata.Load(v1Path);
+                Assert(loadedV1 != null && loadedV1.SchemaVersion == 1, "Legacy schemaVersion 1 must still load cleanly.");
+
+                // 2. V2 round-trip + modCustomData + missing module validation
+                var ext = new VanillaTrainExtensionsSaveData();
+                ext.Carriages.Add(new VanillaCarriageExtensionEntry
+                {
+                    TrainIndex = 0,
+                    CarriageIndex = 1,
+                    VanillaType = "unrailed:storage_wagon",
+                    ExtendedLevel = 4,
+                    AttachedModules = new List<string> { "m5:cooler" },
+                    SyncedProperties = new Dictionary<string, JToken> { ["0:m5:cooler:coolant"] = new JValue("55.5") }
+                });
+                var custom = new Dictionary<string, JToken> { ["future_mod"] = JObject.Parse("{\"flag\":true}") };
+                SaveSidecarMetadata v2 = SaveSidecarMetadata.Create(
+                    "0.1.0", "13338815", new List<ModMetadata>(), new Dictionary<ushort, ResourceId>(), new Dictionary<int, ResourceId>(), ext, custom);
+                string v2Path = Path.Combine(tempDir, "slot0.sav.onrailed.json");
+                v2.SaveAtomic(v2Path);
+
+                SaveSidecarMetadata loadedV2 = SaveSidecarMetadata.Load(v2Path);
+                Assert(loadedV2.SchemaVersion == 2, "Expected schemaVersion 2.");
+                Assert(loadedV2.VanillaTrainExtensions.Carriages[0].ExtendedLevel == 4, "ExtendedLevel round-trip failed.");
+                Assert(loadedV2.ModCustomData["future_mod"]["flag"].Value<bool>(), "modCustomData preservation failed.");
+
+                var emptyReg = new ModRegistryContainer();
+                emptyReg.Freeze();
+                Assert(!loadedV2.ValidateExtensionReferences(emptyReg, out string err, out List<string> missing) && missing.Contains("m5:cooler"),
+                    "Missing module must fail ValidateExtensionReferences.");
+
+                var okReg = new ModRegistryContainer();
+                var okScoped = okReg.CreateScopedRegistries("m5", ModEnvironment.Both);
+                okScoped.WagonModules.Register(
+                    new ResourceId("m5", "cooler"),
+                    new WagonModuleDefinition.Builder(new ResourceId("m5", "m_cooler"), () => new ProbeModuleBehavior()).Build());
+                okScoped.Upgrades.RegisterTier(
+                    VanillaContentIds.StorageWagon,
+                    4,
+                    new UpgradeTierDefinition.Builder(4).Build());
+                okReg.Freeze();
+                Assert(loadedV2.ValidateExtensionReferences(okReg, out _, out _),
+                    "Registered module and Lv.4 tier must pass ValidateExtensionReferences.");
+
+                // Missing Lv.4+ extended tier must fail validation (prevents silent downgrade to Lv.3)
+                var tierMissingExt = new VanillaTrainExtensionsSaveData();
+                tierMissingExt.Carriages.Add(new VanillaCarriageExtensionEntry
+                {
+                    TrainIndex = 0,
+                    CarriageIndex = 2,
+                    VanillaType = "unrailed:crafting_wagon",
+                    ExtendedLevel = 4
+                });
+                SaveSidecarMetadata v2Tier = SaveSidecarMetadata.Create(
+                    "0.1.0", "13338815", new List<ModMetadata>(), new Dictionary<ushort, ResourceId>(), new Dictionary<int, ResourceId>(), tierMissingExt, null);
+                Assert(!v2Tier.ValidateExtensionReferences(okReg, out _, out List<string> missingTiers) && missingTiers.Contains("unrailed:crafting_wagon@Lv.4"),
+                    "Missing Lv.4+ extended tier must fail ValidateExtensionReferences.");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void AssertThrows<T>(Action action, string message) where T : Exception
+        {
+            try
+            {
+                action();
+            }
+            catch (T)
+            {
+                return;
+            }
+            throw new Exception(message + " (expected " + typeof(T).Name + ")");
         }
     }
 }

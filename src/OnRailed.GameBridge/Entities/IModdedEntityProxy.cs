@@ -1,3 +1,4 @@
+using System;
 using OnRailed.Api;
 using OnRailed.Runtime.Network;
 
@@ -10,5 +11,7 @@ namespace OnRailed.GameBridge.Entities
     {
         ResourceId DefinitionId { get; }
         ReplicableEntityCategory Category { get; }
+        Array GetModdedSyncSlots();
+        void SetModdedSyncSlots(Array slots);
     }
 }

@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using OnRailed.Api;
 using OnRailed.Api.Content;
+using OnRailed.Api.Modifiers;
 using OnRailed.Api.Registries;
+using OnRailed.Runtime.Modifiers;
 
 namespace OnRailed.Runtime.Registries
 {
@@ -240,6 +242,9 @@ namespace OnRailed.Runtime.Registries
         public ModRegistry<GameModeDefinition> GameModes { get; } = new ModRegistry<GameModeDefinition>("gamemodes", isGameplayRegistry: true);
         public ModRegistry<WeatherDefinition> Weather { get; } = new ModRegistry<WeatherDefinition>("weather", isGameplayRegistry: true);
         public ModRegistry<UiScreenDefinition> UiScreens { get; } = new ModRegistry<UiScreenDefinition>("uiscreens", isGameplayRegistry: false);
+        public ModRegistry<WagonModuleDefinition> WagonModules { get; } = new ModRegistry<WagonModuleDefinition>("wagon_modules", isGameplayRegistry: true);
+        public VanillaTrainModifierStore Modifiers { get; }
+        public VanillaWagonUpgradeStore Upgrades { get; }
 
         public ModRegistryContainer(IModLogger logger = null)
         {
@@ -249,6 +254,8 @@ namespace OnRailed.Runtime.Registries
             Locomotives = new ModRegistry<LocomotiveDefinition>("locomotives", isGameplayRegistry: true, _replicableIdSync, _replicableIdOwners);
             Entities = new ModRegistry<EntityDefinition>("entities", isGameplayRegistry: true, _replicableIdSync, _replicableIdOwners);
             Tiles = new ModRegistry<TileDefinition>("tiles", isGameplayRegistry: true, _replicableIdSync, _replicableIdOwners);
+            Modifiers = new VanillaTrainModifierStore(logger);
+            Upgrades = new VanillaWagonUpgradeStore(logger);
         }
 
         public IModRegistries CreateScopedRegistries(string modId, ModEnvironment modEnvironment)
@@ -270,6 +277,9 @@ namespace OnRailed.Runtime.Registries
             GameModes.UnregisterAllForMod(modId);
             Weather.UnregisterAllForMod(modId);
             UiScreens.UnregisterAllForMod(modId);
+            WagonModules.UnregisterAllForMod(modId);
+            Modifiers.UnregisterAllForMod(modId);
+            Upgrades.UnregisterAllForMod(modId);
         }
 
         public void Freeze()
@@ -285,6 +295,9 @@ namespace OnRailed.Runtime.Registries
             GameModes.Freeze();
             Weather.Freeze();
             UiScreens.Freeze();
+            WagonModules.Freeze();
+            Modifiers.Freeze();
+            Upgrades.Freeze();
             _isFrozen = true;
 
             _logger?.Info(
@@ -296,7 +309,8 @@ namespace OnRailed.Runtime.Registries
                 ", tiles=" + Tiles.Count +
                 ", gameModes=" + GameModes.Count +
                 ", weather=" + Weather.Count +
-                ", uiScreens=" + UiScreens.Count + ").");
+                ", uiScreens=" + UiScreens.Count +
+                ", wagonModules=" + WagonModules.Count + ").");
         }
 
         public int TotalReplicableEntityCount =>
@@ -345,6 +359,9 @@ namespace OnRailed.Runtime.Registries
             public IModRegistry<GameModeDefinition> GameModes { get; }
             public IModRegistry<WeatherDefinition> Weather { get; }
             public IModRegistry<UiScreenDefinition> UiScreens { get; }
+            public IModRegistry<WagonModuleDefinition> WagonModules { get; }
+            public IVanillaTrainModifierRegistry Modifiers { get; }
+            public IVanillaWagonUpgradeRegistry Upgrades { get; }
 
             public ScopedModRegistries(ModRegistryContainer root, string modId, ModEnvironment modEnv)
             {
@@ -358,6 +375,9 @@ namespace OnRailed.Runtime.Registries
                 GameModes = new ScopedRegistryView<GameModeDefinition>(root.GameModes, modId, modEnv, root._logger);
                 Weather = new ScopedRegistryView<WeatherDefinition>(root.Weather, modId, modEnv, root._logger);
                 UiScreens = new ScopedRegistryView<UiScreenDefinition>(root.UiScreens, modId, modEnv, root._logger);
+                WagonModules = new ScopedRegistryView<WagonModuleDefinition>(root.WagonModules, modId, modEnv, root._logger);
+                Modifiers = root.Modifiers.CreateScopedRegistry(modId, modEnv);
+                Upgrades = root.Upgrades.CreateScopedRegistry(modId, modEnv);
             }
         }
     }

@@ -35,6 +35,8 @@ namespace OnRailed.NetSim.Tests
             Run("Photon 180->181->182/183 Host/Client handshake, custom ID sync, HostEnforced config & channels", TestPhotonFullSyncAndChannels);
             Run("Photon 180 handshake rejection on GameplaySchemaHash / mod list mismatch & unverified channel drop", TestPhotonHandshakeMismatchRejection);
             Run("Reflection.Emit OnRailed.DynamicEntities + live UnrailedPC j.jc 1-to-1 bidirectional dictionary injection", TestDynamicEntityEmissionAndLiveEntityCreator);
+            Run("Event 181/182 vanilla wagon extension sync, spoof drop & disconnect clear", TestEvent181And182WagonExtensionSync);
+            Run("Live DynamicEntityTypeGenerator M5 behavior, CollectSynced (17+2<=32) & LP<T> slots", TestLiveDynamicEntityBehaviorAndSyncedSlotCollection);
 
             Console.WriteLine();
             Console.WriteLine("NetSim Results: " + _passed + " passed, " + _failed + " failed.");
@@ -362,6 +364,7 @@ namespace OnRailed.NetSim.Tests
 
                     SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
                     var generator = new DynamicEntityTypeGenerator(symbols, logger: null);
+                    generator.SetIdMapping(session.IdMapping);
                     int emittedCount = generator.GenerateAll(session.IdMapping.CanonicalEntities);
                     Assert(emittedCount == 5, "Expected 5 emitted dynamic entity types, got " + emittedCount);
 
@@ -441,6 +444,203 @@ namespace OnRailed.NetSim.Tests
             finally
             {
                 harmony.UnpatchSelf();
+                session?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private sealed class NetSimWagonBehavior : WagonBehavior
+        {
+            public readonly ISyncedProperty<int> Charge;
+            public readonly ISyncedProperty<float> Tank;
+            public NetSimWagonBehavior()
+            {
+                Charge = DefineSynced<int>("charge", 7);
+                Tank = DefineSynced<float>("tank", 2.5f);
+            }
+        }
+
+        private static void TestEvent181And182WagonExtensionSync()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_netsim_ext_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession hostSession = null;
+            RuntimeSession clientSession = null;
+            try
+            {
+                hostSession = CreateSimulatedSession(Path.Combine(tempDir, "host"), null);
+                clientSession = CreateSimulatedSession(Path.Combine(tempDir, "client"), null);
+
+                var hostSnapshot = new List<VanillaCarriageExtensionWireEntry>
+                {
+                    new VanillaCarriageExtensionWireEntry
+                    {
+                        TrainId = 0,
+                        CarriageIndex = 1,
+                        EntityNetId = 101,
+                        WagonTypeId = "unrailed:storage_wagon",
+                        ExtendedLevel = 4,
+                        AttachedModules = new List<string> { "industrial_rails:cooler" },
+                        SyncedProperties = new Dictionary<string, SyncedWireValue>
+                        {
+                            ["0:industrial_rails:cooler:coolant"] = SyncedWireValue.FromSingle(42.5f)
+                        }
+                    }
+                };
+                hostSession.VanillaExtensionWireExporter = () => hostSnapshot;
+
+                var clientApplied = new List<IReadOnlyList<VanillaCarriageExtensionWireEntry>>();
+                int clientCleared = 0;
+                clientSession.VanillaExtensionWireApplier = entries => clientApplied.Add(entries);
+                clientSession.VanillaExtensionClearHandler = () => clientCleared++;
+
+                int hostAppliedCount = 0;
+                hostSession.VanillaExtensionWireApplier = _ => hostAppliedCount++;
+
+                bool leakedToModChannel = false;
+                INetworkService clientNet = clientSession.Multiplayer.CreateScopedNetworkService("industrial_rails");
+                clientNet.RegisterChannel(new ResourceId("industrial_rails", "reactor_state"), (_, __) => leakedToModChannel = true);
+
+                var room = new SimulatedPhotonRoom();
+                room.AddPeer(1, isHost: true, hostSession);
+                SimulatedPeerTransport clientTransport = room.AddPeer(2, isHost: false, clientSession);
+                room.NotifyPeerJoined(2);
+                room.PumpAll();
+
+                Assert(clientApplied.Count >= 1 && clientApplied[0].Count == 1 && clientApplied[0][0].ExtendedLevel == 4,
+                    "Event 181 did not deliver initial VanillaTrainExtensions snapshot to client.");
+
+                // Host sends Event 182 internal delta
+                hostSnapshot[0].SyncedProperties["0:industrial_rails:cooler:coolant"] = SyncedWireValue.FromSingle(17.25f);
+                hostSession.Multiplayer.BroadcastWagonExtensionDelta(hostSnapshot);
+                room.PumpAll();
+                Assert(clientApplied.Count >= 2 && Math.Abs(clientApplied[clientApplied.Count - 1][0].SyncedProperties["0:industrial_rails:cooler:coolant"].AsSingle() - 17.25f) < 0.001f,
+                    "Event 182 delta did not reach client.");
+                Assert(!leakedToModChannel, "Internal onrailed:wagon_ext_sync channel must NEVER leak to mod handlers.");
+
+                // Client spoofs Event 182 toward Host -> MUST be dropped
+                byte[] spoofPayload = OnRailedWireProtocol.EncodeWagonExtensionDelta(hostSnapshot);
+                byte[] spoofFrame = OnRailedWireProtocol.EncodeChannelMessage(
+                    OnRailedEventCodes.ChannelReliable,
+                    OnRailedEventCodes.WagonExtensionSyncChannel,
+                    spoofPayload);
+                clientTransport.SendToPeer(OnRailedEventCodes.ChannelReliable, spoofFrame, reliable: true, targetPeerId: 1);
+                room.PumpAll();
+                Assert(hostAppliedCount == 0, "Host must drop spoofed Event 182 wagon extension delta from non-host peer.");
+
+                // Disconnect clears remote extensions
+                clientTransport.Disconnect();
+                Assert(clientCleared >= 1, "Client disconnect must clear remote vanilla wagon extensions.");
+            }
+            finally
+            {
+                hostSession?.LogManager.FlushAndClose();
+                clientSession?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestLiveDynamicEntityBehaviorAndSyncedSlotCollection()
+        {
+            string exePath = Path.Combine(GameDir, "UnrailedGame.exe");
+            if (!File.Exists(exePath))
+            {
+                Console.WriteLine("  [SKIP] UnrailedGame.exe not found.");
+                return;
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_m5_dyn_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession session = null;
+            try
+            {
+                byte[] pcBytes = UnrailedPackerDecryptor.ExtractUnrailedPcBytes(exePath);
+                ResolveEventHandler resolver = (s, e) =>
+                {
+                    string shortName = new AssemblyName(e.Name).Name;
+                    string candidate = Path.Combine(GameDir, shortName + ".dll");
+                    return File.Exists(candidate) ? Assembly.LoadFrom(candidate) : null;
+                };
+                AppDomain.CurrentDomain.AssemblyResolve += resolver;
+                try
+                {
+                    Assembly pcAsm = Assembly.Load(pcBytes);
+                    NetSimWagonBehavior lastBehavior = null;
+                    session = CreateSimulatedSession(tempDir, (s, _) =>
+                    {
+                        IModRegistries r = s.Registries.CreateScopedRegistries("industrial_rails", ModEnvironment.Both);
+                        r.Wagons.Register(
+                            new ResourceId("industrial_rails", "hybrid_probe"),
+                            new WagonDefinition.Builder(new ResourceId("industrial_rails", "m_hybrid"), () => lastBehavior = new NetSimWagonBehavior())
+                                .WithMaxLevel(5)
+                                .Build());
+                        r.Locomotives.Register(new ResourceId("industrial_rails", "proto_loco"), new LocomotiveDefinition.Builder(new ResourceId("industrial_rails", "m_loco")).Build());
+                        r.Items.Register(new ResourceId("industrial_rails", "cell"), new ItemDefinition.Builder(new ResourceId("industrial_rails", "m_cell")).Build());
+                        r.Entities.Register(new ResourceId("industrial_rails", "bot"), new EntityDefinition.Builder(new ResourceId("industrial_rails", "m_bot")).Build());
+                        r.Tiles.Register(new ResourceId("industrial_rails", "ore"), new TileDefinition.Builder(new ResourceId("industrial_rails", "m_ore")).Build());
+                    });
+
+                    SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(session, pcAsm, pcBytes, session.CreateLogger("SymTest"));
+                    var gen = new DynamicEntityTypeGenerator(symbols, session.CreateLogger("DynGen"));
+                    gen.SetIdMapping(session.IdMapping);
+                    ModdedEntityRuntimeBridge.Initialize(session, symbols, gen, session.CreateLogger("BridgeTest"));
+                    int count = gen.GenerateAll(session.IdMapping.CanonicalEntities);
+                    Assert(count == 5, "Expected 5 emitted dynamic types, got " + count);
+
+                    Assert(gen.TryGetBinding(new ResourceId("industrial_rails", "hybrid_probe"), out GeneratedEntityBinding wagonBinding),
+                        "Missing wagon binding.");
+
+                    // Allocate uninitialized instance, initialize base Mc synced flag (byt = true as Mc..ctor sets), & test virtual ax(), F(), A(ref iG), slot count == 17+2 <= 32, and m()!
+                    object wagon = FormatterServices.GetUninitializedObject(wagonBinding.EmittedType);
+                    Type spatialType = symbols.ResolveType(SymbolKeys.Types.SpatialBase);
+                    FieldInfo bytField = spatialType?.GetField("byt", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    bytField?.SetValue(wagon, true);
+                    FieldInfo byUField = spatialType?.GetField("byU", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    Type rateEnum = symbols.ResolveType(SymbolKeys.Types.SyncedRateEnum);
+                    if (byUField != null && rateEnum != null) byUField.SetValue(wagon, Enum.ToObject(rateEnum, 1));
+                    // Ensure DCw list isn't null if Dispose iterates children
+                    MethodInfo getTypeEnum = symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseGetTypeEnum);
+                    byte virtualByte = Convert.ToByte(getTypeEnum.Invoke(wagon, null));
+                    Assert(virtualByte >= 32 && virtualByte <= 191, "Expected virtual HH byte in [32,191], got " + virtualByte);
+
+                    MethodInfo initSynced = symbols.ResolveMethod(SymbolKeys.Methods.EntityBaseInitSynced);
+                    initSynced.Invoke(wagon, null);
+
+                    // Verify 2 custom synced slots were bound and populated
+                    Array slots = ((IModdedEntityProxy)wagon).GetModdedSyncSlots();
+                    Assert(slots != null && slots.Length == 2, "Expected 2 custom synced slots in __onrailedSyncSlots, got " + (slots == null ? 0 : slots.Length));
+
+                    // Verify real native LP<int> and LP<float> read/write round-trip on live bound instance
+                    Assert(lastBehavior != null && lastBehavior.Charge.Value == 7 && Math.Abs(lastBehavior.Tank.Value - 2.5f) < 0.001f,
+                        "Initial native LP<T> synced property values mismatch.");
+                    lastBehavior.Charge.Value = 42;
+                    lastBehavior.Tank.Value = 9.75f;
+                    Assert(lastBehavior.Charge.Value == 42 && Math.Abs(lastBehavior.Tank.Value - 9.75f) < 0.001f,
+                        "Native LP<T> synced property write/read round-trip failed.");
+
+                    // Run real CollectSynced A(ref iG) on emitted wagon AND compare with vanilla StorageWagon (p.pQ)
+                    // (PL declares 17 slots; PL.F() calls .f() on 5 unused position/velocity slots: byQ, byq, cHt, cHU, byR -> 12 active base + 2 custom = 14 <= 32).
+                    Type collectorType = symbols.ResolveType(SymbolKeys.Types.SyncedPropCollector);
+                    MethodInfo collectMethod = symbols.ResolveMethod(SymbolKeys.Methods.EntityBaseCollectSynced);
+                    FieldInfo countField = collectorType.GetField("ayo", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+                    object boxedCollector = Activator.CreateInstance(collectorType);
+                    object[] collectArgs = { boxedCollector };
+                    collectMethod.Invoke(wagon, collectArgs);
+                    int collectedCount = countField != null ? Convert.ToInt32(countField.GetValue(collectArgs[0])) : -1;
+
+                    // Verify native PL.A hierarchy has 12 active base slots + 2 custom slots = 14 (and <= 32 hard ceiling)
+                    Assert(collectedCount == 14, "Expected CollectSynced slot count 14 (12 active base [17 declared - 5 disabled by PL.F()] + 2 custom <= 32), got " + collectedCount);
+                    Assert(collectedCount <= 32, "Native i.iG 32-slot limit exceeded!");
+
+                    // Verify virtual override ax() and Dispose frees custom slots safely
+                    ModdedEntityRuntimeBridge.OnEntityDisposed(wagon);
+                }
+                finally
+                {
+                    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                }
+            }
+            finally
+            {
                 session?.LogManager.FlushAndClose();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }

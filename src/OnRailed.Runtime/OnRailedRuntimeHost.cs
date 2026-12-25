@@ -8,6 +8,7 @@ using OnRailed.Api.Audio;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
 using OnRailed.Api.Localization;
+using OnRailed.Api.Modifiers;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
@@ -385,6 +386,8 @@ namespace OnRailed.Runtime
             public IModConfig Config { get; }
             public IEventBus Events { get; }
             public IModRegistries Registries { get; }
+            public IVanillaTrainModifierRegistry Modifiers => Registries.Modifiers;
+            public IVanillaWagonUpgradeRegistry Upgrades => Registries.Upgrades;
             public INetworkService Network { get; }
             public IModServiceRegistry Services { get; }
             public IAssetService Assets { get; }
@@ -425,6 +428,8 @@ namespace OnRailed.Runtime
             public IReadOnlyList<ModMetadata> LoadedMods { get; }
             public IEventBus Events { get; }
             public IModRegistries Registries { get; }
+            public IVanillaTrainModifierRegistry Modifiers => Registries.Modifiers;
+            public IVanillaWagonUpgradeRegistry Upgrades => Registries.Upgrades;
             public INetworkService Network { get; }
             public IModServiceRegistry Services { get; }
             public IAssetService Assets { get; }

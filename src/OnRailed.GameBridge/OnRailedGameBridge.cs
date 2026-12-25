@@ -8,6 +8,7 @@ using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.Events;
 using OnRailed.GameBridge.Isolation;
 using OnRailed.GameBridge.Localization;
+using OnRailed.GameBridge.Modifiers;
 using OnRailed.GameBridge.Network;
 using OnRailed.GameBridge.Persistence;
 using OnRailed.GameBridge.Symbols;
@@ -140,9 +141,17 @@ namespace OnRailed.GameBridge
                 int eventHookCount = GameEventHooks.Install(_harmony, _session, _symbols, _logger);
 
                 _entityGenerator = new DynamicEntityTypeGenerator(_symbols, _logger);
+                _entityGenerator.SetIdMapping(_session.IdMapping);
+                ModdedEntityRuntimeBridge.Initialize(_session, _symbols, _entityGenerator, _logger);
                 if (!EntityCreatorInjectionHook.Install(_harmony, _session, _symbols, _entityGenerator, _logger))
                 {
                     throw new InvalidOperationException("Essential EntityCreatorInjectionHook (j.jc::A() Postfix) failed to install.");
+                }
+
+                int m5HookCount = VanillaModifierAndUpgradeHooks.Install(_harmony, _session, _symbols, _entityGenerator, _logger, out bool m5Ok);
+                if (!m5Ok)
+                {
+                    throw new InvalidOperationException("Essential VanillaModifierAndUpgradeHooks (M5 modifiers/upgrades/shop/modules) failed to install.");
                 }
 
                 int photonSyncCount = GamePhotonTransportBridge.Install(_harmony, _session, _symbols, _logger, out bool photonSyncOk);
@@ -185,7 +194,8 @@ namespace OnRailed.GameBridge
                     "OnRailed.GameBridge phase 2 complete (" + total +
                     " deferred safety isolation patch(es), " + eventHookCount + " EventBus hook(s), " +
                     photonSyncCount + " Photon sync hook(s), " + sidecarCount + " save sidecar hook(s), " +
-                    (assetHookCount + audioHookCount + locHookCount + uiHookCount) + " M4 asset/audio/loc/UI hook(s) applied).");
+                    (assetHookCount + audioHookCount + locHookCount + uiHookCount) + " M4 asset/audio/loc/UI hook(s), " +
+                    m5HookCount + " M5 modifier/upgrade/shop/module hook(s) applied).");
             }
             catch (Exception ex)
             {

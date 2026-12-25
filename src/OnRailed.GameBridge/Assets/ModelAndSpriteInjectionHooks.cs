@@ -124,6 +124,7 @@ namespace OnRailed.GameBridge.Assets
         private static void OnLoadModelsPostfix(object __instance)
         {
             if (__instance == null || _session == null) return;
+            OnRailed.GameBridge.Entities.ModdedEntityRuntimeBridge.ActiveAssetManager = __instance;
 
             List<DiscoveredModelAsset> models = _session.Assets.SnapshotModels();
             if (models.Count == 0) return;

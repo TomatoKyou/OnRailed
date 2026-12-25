@@ -41,6 +41,10 @@ namespace OnRailed.Runtime.Network
         public const ushort MinCustomEntityNetId = 4096;
         public const ushort MaxCustomEntityNetId = ushort.MaxValue;
         public const int MinCustomBiomeId = 100;
+        public const byte MinVirtualWagonByte = 32;
+        public const byte MaxVirtualWagonByte = 191;
+        public const byte MinVirtualModuleByte = 192;
+        public const byte MaxVirtualModuleByte = 254;
 
         private readonly object _sync = new object();
         private readonly List<ReplicableEntityDescriptor> _canonicalEntities = new List<ReplicableEntityDescriptor>();
@@ -58,6 +62,11 @@ namespace OnRailed.Runtime.Network
         private Dictionary<ushort, ResourceId> _activeEntityIdToResource = new Dictionary<ushort, ResourceId>();
         private Dictionary<ResourceId, int> _activeResourceToBiomeId = new Dictionary<ResourceId, int>();
         private Dictionary<int, ResourceId> _activeBiomeIdToResource = new Dictionary<int, ResourceId>();
+
+        private Dictionary<ResourceId, byte> _wagonResourceToVirtualByte = new Dictionary<ResourceId, byte>();
+        private Dictionary<byte, ResourceId> _virtualByteToWagonResource = new Dictionary<byte, ResourceId>();
+        private Dictionary<ResourceId, byte> _moduleResourceToVirtualByte = new Dictionary<ResourceId, byte>();
+        private Dictionary<byte, ResourceId> _virtualByteToModuleResource = new Dictionary<byte, ResourceId>();
 
         private bool _initialized;
 
@@ -138,8 +147,83 @@ namespace OnRailed.Runtime.Network
                     _defaultBiomeIdToResource[biomeId] = resId;
                 }
 
+                // Allocate deterministic virtual HH byte codes for custom wagons (32..191) and wagon modules (192..254)
+                var wagonIds = new List<ResourceId>();
+                foreach (KeyValuePair<ResourceId, WagonDefinition> kvp in registries.Wagons.Entries)
+                {
+                    wagonIds.Add(kvp.Key);
+                }
+                wagonIds.Sort();
+                int maxWagonBytes = MaxVirtualWagonByte - MinVirtualWagonByte + 1;
+                if (wagonIds.Count > maxWagonBytes)
+                {
+                    throw new InvalidOperationException(
+                        "Registered custom wagon count (" + wagonIds.Count + ") exceeds virtual shop byte capacity (" + maxWagonBytes + ").");
+                }
+                _wagonResourceToVirtualByte = new Dictionary<ResourceId, byte>(wagonIds.Count);
+                _virtualByteToWagonResource = new Dictionary<byte, ResourceId>(wagonIds.Count);
+                for (int i = 0; i < wagonIds.Count; i++)
+                {
+                    byte b = (byte)(MinVirtualWagonByte + i);
+                    _wagonResourceToVirtualByte[wagonIds[i]] = b;
+                    _virtualByteToWagonResource[b] = wagonIds[i];
+                }
+
+                var moduleIds = new List<ResourceId>();
+                foreach (KeyValuePair<ResourceId, OnRailed.Api.Modifiers.WagonModuleDefinition> kvp in registries.WagonModules.Entries)
+                {
+                    moduleIds.Add(kvp.Key);
+                }
+                moduleIds.Sort();
+                int maxModuleBytes = MaxVirtualModuleByte - MinVirtualModuleByte + 1;
+                if (moduleIds.Count > maxModuleBytes)
+                {
+                    throw new InvalidOperationException(
+                        "Registered wagon module count (" + moduleIds.Count + ") exceeds virtual shop byte capacity (" + maxModuleBytes + ").");
+                }
+                _moduleResourceToVirtualByte = new Dictionary<ResourceId, byte>(moduleIds.Count);
+                _virtualByteToModuleResource = new Dictionary<byte, ResourceId>(moduleIds.Count);
+                for (int i = 0; i < moduleIds.Count; i++)
+                {
+                    byte b = (byte)(MinVirtualModuleByte + i);
+                    _moduleResourceToVirtualByte[moduleIds[i]] = b;
+                    _virtualByteToModuleResource[b] = moduleIds[i];
+                }
+
                 _initialized = true;
                 ResetToDefaultsUnsafe();
+            }
+        }
+
+        public bool TryGetVirtualWagonByte(ResourceId wagonId, out byte virtualByte)
+        {
+            lock (_sync)
+            {
+                return _wagonResourceToVirtualByte.TryGetValue(wagonId, out virtualByte);
+            }
+        }
+
+        public bool TryGetWagonResourceByVirtualByte(byte virtualByte, out ResourceId wagonId)
+        {
+            lock (_sync)
+            {
+                return _virtualByteToWagonResource.TryGetValue(virtualByte, out wagonId);
+            }
+        }
+
+        public bool TryGetVirtualModuleByte(ResourceId moduleId, out byte virtualByte)
+        {
+            lock (_sync)
+            {
+                return _moduleResourceToVirtualByte.TryGetValue(moduleId, out virtualByte);
+            }
+        }
+
+        public bool TryGetModuleResourceByVirtualByte(byte virtualByte, out ResourceId moduleId)
+        {
+            lock (_sync)
+            {
+                return _virtualByteToModuleResource.TryGetValue(virtualByte, out moduleId);
             }
         }
 

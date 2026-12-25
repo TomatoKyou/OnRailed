@@ -6,7 +6,10 @@ using System.Runtime.CompilerServices;
 using HarmonyLib;
 using OnRailed.Api;
 using OnRailed.Api.Events;
+using OnRailed.GameBridge.Entities;
+using OnRailed.GameBridge.Events;
 using OnRailed.GameBridge.Isolation;
+using OnRailed.GameBridge.Modifiers;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 using OnRailed.Runtime.Persistence;
@@ -32,6 +35,9 @@ namespace OnRailed.GameBridge.Persistence
         private static IModLogger _logger;
         private static string _lastReplaySidecarPath;
         private static long _lastReplaySidecarTicks;
+
+        private static readonly ConditionalWeakTable<object, VanillaTrainExtensionsSaveData> PendingExtensions =
+            new ConditionalWeakTable<object, VanillaTrainExtensionsSaveData>();
 
         private sealed class AbortedLoadMarker
         {
@@ -139,9 +145,9 @@ namespace OnRailed.GameBridge.Persistence
                 harmony,
                 symbols.ResolveMethod(SymbolKeys.Methods.SessionLoaderLoadSave),
                 prefix: new HarmonyMethod(typeof(SaveSidecarHooks), nameof(OnSessionLoaderLoadSavePrefix)),
-                postfix: null,
+                postfix: new HarmonyMethod(typeof(SaveSidecarHooks), nameof(OnSessionLoaderLoadSavePostfix)),
                 logger,
-                "SaveSidecar: " + symbols.DescribeMethod(SymbolKeys.Methods.SessionLoaderLoadSave) + " [guard aborted save load]");
+                "SaveSidecar: " + symbols.DescribeMethod(SymbolKeys.Methods.SessionLoaderLoadSave) + " [guard aborted load & restore v2 extensions]");
             if (loadSaveOk) patched++;
 
             essentialOk = saveWriteOk &&
@@ -248,6 +254,13 @@ namespace OnRailed.GameBridge.Persistence
                 throw new InvalidDataException(corruptReason, ex);
             }
 
+            if (!sidecar.ValidateExtensionReferences(_session.Registries, out string repExtErr, out List<string> repMissingMods))
+            {
+                _logger?.Error("SaveSidecar: Aborted opening replay '" + __0 + "' — " + repExtErr);
+                _session.EventBus.Publish(new SaveLoadAbortedEvent(__0, repExtErr, repMissingMods));
+                throw new InvalidDataException(repExtErr);
+            }
+
             if (!_session.IdMapping.ApplySaveSidecar(
                 sidecar,
                 _session.InitializedModMetadata,
@@ -265,6 +278,9 @@ namespace OnRailed.GameBridge.Persistence
         private static void OnSessionLoaderCtorPostfix(object __2)
         {
             if (_session == null) return;
+            GameEventHooks.ResetSessionBehaviors();
+            GameWorldContextWrapper.ClearActiveContext();
+            VanillaModifierAndUpgradeHooks.ResetDeltaQueue();
 
             if (__2 == null && !_session.Multiplayer.IsClientSyncCompleted)
             {
@@ -342,6 +358,13 @@ namespace OnRailed.GameBridge.Persistence
                 return false;
             }
 
+            if (!sidecar.ValidateExtensionReferences(_session.Registries, out string savExtErr, out List<string> savMissingMods))
+            {
+                AbortSaveLoad(__instance, relativeSavePath, savExtErr, savMissingMods);
+                __result = false;
+                return false;
+            }
+
             if (!_session.IdMapping.ApplySaveSidecar(
                 sidecar,
                 _session.InitializedModMetadata,
@@ -351,6 +374,12 @@ namespace OnRailed.GameBridge.Persistence
                 AbortSaveLoad(__instance, relativeSavePath, errorReason, missingMods);
                 __result = false;
                 return false;
+            }
+
+            if (sidecar.VanillaTrainExtensions != null && sidecar.VanillaTrainExtensions.Carriages.Count > 0)
+            {
+                PendingExtensions.Remove(__instance);
+                PendingExtensions.Add(__instance, sidecar.VanillaTrainExtensions);
             }
 
             // If Host loaded a save while verified multiplayer peers are already in the room, push updated Event 181 table!
@@ -369,6 +398,39 @@ namespace OnRailed.GameBridge.Persistence
                 return false;
             }
             return true;
+        }
+
+        private static void OnSessionLoaderLoadSavePostfix(object __instance)
+        {
+            if (_session == null || __instance == null || AbortedLoaders.TryGetValue(__instance, out _))
+            {
+                return;
+            }
+
+            if (PendingExtensions.TryGetValue(__instance, out VanillaTrainExtensionsSaveData pending))
+            {
+                PendingExtensions.Remove(__instance);
+                try
+                {
+                    object loaderWorld = _worldField != null ? _worldField.GetValue(__instance) : null;
+                    GameWorldContextWrapper ctx = GameWorldContextWrapper.TryFromSessionLoaderWorld(loaderWorld);
+                    if (ctx != null && ctx.Trains.Count > 0)
+                    {
+                        _session.PendingSaveExtensionRestorer?.Invoke(pending);
+                        _session.Multiplayer.BroadcastUpdatedRegistrySync();
+                        _logger?.Info("SaveSidecar: Restored " + pending.Carriages.Count + " vanilla carriage extension record(s) from save v2.");
+                    }
+                    else
+                    {
+                        VanillaModifierAndUpgradeHooks.DeferRestoreExtensions(pending);
+                        _logger?.Info("SaveSidecar: Deferred restore of " + pending.Carriages.Count + " vanilla carriage extension record(s) until world TrainSystem is active.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn("SaveSidecar: Failed restoring vanilla carriage extensions: " + ex.Message);
+                }
+            }
         }
 
         private static void AbortSaveLoad(object loaderInstance, string savePath, string reason, IReadOnlyList<string> missingMods)

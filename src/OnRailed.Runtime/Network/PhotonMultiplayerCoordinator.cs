@@ -299,10 +299,11 @@ namespace OnRailed.Runtime.Network
             {
                 if (transport.IsHost)
                 {
-                    // Local client was promoted to Host after host migration: request Event 180 handshake from remaining peers
+                    // Local client was promoted to Host after host migration: revert to local configs and request Event 180 handshake
+                    _session.ClearAllRemoteConfigOverrides();
                     byte[] req = OnRailedWireProtocol.EncodeHandshakeRequestHello();
                     transport.Broadcast(OnRailedEventCodes.Handshake, req, reliable: true);
-                    _logger?.Info("NetSync: Promoted to Host after peer " + peerId + " left; requested Event 180 re-handshake.");
+                    _logger?.Info("NetSync: Promoted to Host after peer " + peerId + " left; cleared remote config overrides and requested Event 180 re-handshake.");
                 }
                 else
                 {
@@ -320,7 +321,50 @@ namespace OnRailed.Runtime.Network
         {
             _session.IdMapping.ResetToDefaults();
             _session.ClearAllRemoteConfigOverrides();
-            _logger?.Info("NetSync: Disconnected from multiplayer session; restored default registry IDs and local configs.");
+            _session.ClearRemoteVanillaTrainExtensions();
+            _logger?.Info("NetSync: Disconnected from multiplayer session; restored default registry IDs, local configs, and cleared remote wagon extensions.");
+        }
+
+        public void BroadcastWagonExtensionDelta(IReadOnlyList<VanillaCarriageExtensionWireEntry> deltaEntries)
+        {
+            if (deltaEntries == null || deltaEntries.Count == 0 || !_session.RequiresMultiplayerIsolation)
+            {
+                return;
+            }
+
+            IPhotonTransportAdapter transport;
+            List<int> verifiedPeers;
+            lock (_sync)
+            {
+                transport = _transport;
+                if (transport == null || _verifiedClientPeers.Count == 0) return;
+                verifiedPeers = new List<int>(_verifiedClientPeers);
+            }
+
+            if (!transport.IsConnected || !transport.IsHost)
+            {
+                return;
+            }
+
+            byte[] packet;
+            try
+            {
+                byte[] payload = OnRailedWireProtocol.EncodeWagonExtensionDelta(deltaEntries);
+                packet = OnRailedWireProtocol.EncodeChannelMessage(
+                    OnRailedEventCodes.ChannelReliable,
+                    OnRailedEventCodes.WagonExtensionSyncChannel,
+                    payload);
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("NetSync: Failed encoding Event 182 wagon extension delta.", ex);
+                return;
+            }
+
+            for (int i = 0; i < verifiedPeers.Count; i++)
+            {
+                transport.SendToPeer(OnRailedEventCodes.ChannelReliable, packet, reliable: true, verifiedPeers[i]);
+            }
         }
 
         private void ProcessIncomingPhotonEvent(int senderPeerId, byte eventCode, byte[] data, int length, long epoch)
@@ -574,7 +618,8 @@ namespace OnRailed.Runtime.Network
                 GameplaySchemaHash = _session.GameplaySchemaHash,
                 EntityIds = entities,
                 BiomeIds = biomes,
-                HostEnforcedConfigs = _session.ExportAllHostEnforcedConfigs()
+                HostEnforcedConfigs = _session.ExportAllHostEnforcedConfigs(),
+                VanillaTrainExtensions = _session.ExportVanillaTrainExtensionsForWire()
             };
 
             return OnRailedWireProtocol.EncodeRegistrySync(syncFrame);
@@ -737,6 +782,7 @@ namespace OnRailed.Runtime.Network
             }
 
             _session.ApplyRemoteHostEnforcedConfigs(frame.HostEnforcedConfigs);
+            _session.ApplyRemoteVanillaTrainExtensions(frame.VanillaTrainExtensions);
 
             bool disconnectedConcurrently = false;
             lock (_sync)
@@ -756,12 +802,14 @@ namespace OnRailed.Runtime.Network
             {
                 _session.IdMapping.ResetToDefaults();
                 _session.ClearAllRemoteConfigOverrides();
+                _session.ClearRemoteVanillaTrainExtensions();
                 return;
             }
 
             _logger?.Info(
                 "NetSync: Applied Host Event 181 registry & config sync from peer " + senderPeerId +
-                " (" + frame.EntityIds.Count + " entities, " + frame.BiomeIds.Count + " biomes).");
+                " (" + frame.EntityIds.Count + " entities, " + frame.BiomeIds.Count + " biomes, " +
+                frame.VanillaTrainExtensions.Count + " wagon extension(s)).");
         }
 
         private void HandleChannelPacket(
@@ -803,6 +851,29 @@ namespace OnRailed.Runtime.Network
             if (!OnRailedWireProtocol.TryDecodeChannelMessage(eventCode, data, length, out ResourceId channel, out byte[] payload))
             {
                 _logger?.Warn("NetSync: Dropped malformed channel packet (code=" + eventCode + ") from peer " + senderPeerId + ".");
+                return;
+            }
+
+            // Internal OnRailed channel for live vanilla wagon extension deltas (never exposed to mod subscriptions)
+            if (channel == OnRailedEventCodes.WagonExtensionSyncChannel)
+            {
+                if (eventCode != OnRailedEventCodes.ChannelReliable || !isFromHost || localIsHost)
+                {
+                    if (!isFromHost && !localIsHost)
+                    {
+                        _logger?.Warn("NetSync: Ignored spoofed onrailed:wagon_ext_sync packet from non-host peer " + senderPeerId + ".");
+                    }
+                    return;
+                }
+
+                if (OnRailedWireProtocol.TryDecodeWagonExtensionDelta(payload, out List<VanillaCarriageExtensionWireEntry> delta))
+                {
+                    _session.ApplyRemoteVanillaTrainExtensions(delta);
+                }
+                else
+                {
+                    _logger?.Warn("NetSync: Dropped malformed onrailed:wagon_ext_sync delta payload from host.");
+                }
                 return;
             }
 

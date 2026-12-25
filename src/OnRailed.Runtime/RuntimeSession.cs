@@ -32,6 +32,15 @@ namespace OnRailed.Runtime
             new Dictionary<string, JsonModConfig>(StringComparer.Ordinal);
         private volatile IReadOnlyList<ModMetadata> _initializedModMetadata = EmptyMods;
 
+        // M5 hooks wired by GameBridge for live vanilla wagon extension persistence & Event 181/182 replication
+        public Func<VanillaTrainExtensionsSaveData> VanillaExtensionSaveSnapshotProvider { get; set; }
+        public Func<List<VanillaCarriageExtensionWireEntry>> VanillaExtensionWireExporter { get; set; }
+        public Action<IReadOnlyList<VanillaCarriageExtensionWireEntry>> VanillaExtensionWireApplier { get; set; }
+        public Action VanillaExtensionClearHandler { get; set; }
+        public Action<VanillaTrainExtensionsSaveData> PendingSaveExtensionRestorer { get; set; }
+        public Func<Dictionary<string, Newtonsoft.Json.Linq.JToken>> ModCustomDataSaveSnapshotProvider { get; set; }
+        public Action<Dictionary<string, Newtonsoft.Json.Linq.JToken>> ModCustomDataLoadHandler { get; set; }
+
         public string GameRoot { get; }
         public SemVersion FrameworkVersion { get; }
         public string GameBuildId { get; }
@@ -285,12 +294,73 @@ namespace OnRailed.Runtime
                 out Dictionary<ushort, ResourceId> entityIds,
                 out Dictionary<int, ResourceId> biomeIds);
 
+            VanillaTrainExtensionsSaveData extensions = null;
+            try
+            {
+                extensions = VanillaExtensionSaveSnapshotProvider?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                CreateLogger("SaveSidecar").Error("Failed snapshotting vanilla train extensions for save sidecar.", ex);
+                throw;
+            }
+
+            Dictionary<string, Newtonsoft.Json.Linq.JToken> customData = null;
+            try
+            {
+                customData = ModCustomDataSaveSnapshotProvider?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                CreateLogger("SaveSidecar").Error("Failed snapshotting modCustomData for save sidecar.", ex);
+                throw;
+            }
+
             return SaveSidecarMetadata.Create(
                 FrameworkVersion.ToString(),
                 GameBuildId,
                 _initializedModMetadata,
                 entityIds,
-                biomeIds);
+                biomeIds,
+                extensions,
+                customData);
+        }
+
+        public List<VanillaCarriageExtensionWireEntry> ExportVanillaTrainExtensionsForWire()
+        {
+            try
+            {
+                return VanillaExtensionWireExporter?.Invoke() ?? new List<VanillaCarriageExtensionWireEntry>();
+            }
+            catch (Exception ex)
+            {
+                CreateLogger("NetSync").Error("Failed exporting vanilla train extensions for Event 181 wire sync.", ex);
+                return new List<VanillaCarriageExtensionWireEntry>();
+            }
+        }
+
+        public void ApplyRemoteVanillaTrainExtensions(IReadOnlyList<VanillaCarriageExtensionWireEntry> entries)
+        {
+            if (entries == null || entries.Count == 0) return;
+            try
+            {
+                VanillaExtensionWireApplier?.Invoke(entries);
+            }
+            catch (Exception ex)
+            {
+                CreateLogger("NetSync").Warn("Failed applying remote vanilla wagon extensions: " + ex.Message);
+            }
+        }
+
+        public void ClearRemoteVanillaTrainExtensions()
+        {
+            try
+            {
+                VanillaExtensionClearHandler?.Invoke();
+            }
+            catch
+            {
+            }
         }
 
         public IModLogger CreateLogger(string source)

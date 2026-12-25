@@ -4,7 +4,9 @@ using System.IO;
 using System.Text;
 using OnRailed.Api;
 using OnRailed.Api.Content;
+using OnRailed.Api.Modifiers;
 using OnRailed.Runtime.Loader;
+using OnRailed.Runtime.Modifiers;
 using OnRailed.Runtime.Registries;
 
 namespace OnRailed.Runtime.Hashing
@@ -40,6 +42,17 @@ namespace OnRailed.Runtime.Hashing
                 hasher.UpdateSingleLE(kvp.Value.Footprint.X);
                 hasher.UpdateSingleLE(kvp.Value.Footprint.Y);
                 hasher.UpdateInt32LE(kvp.Value.MaxLevel);
+                hasher.UpdateInt32LE(kvp.Value.StorageCapacity);
+                hasher.UpdateSingleLE(kvp.Value.OverheatThreshold);
+                hasher.UpdateInt32LE(kvp.Value.ShopRule.BaseBoltPrice);
+                hasher.UpdateSingleLE(kvp.Value.ShopRule.SelectionWeight);
+                hasher.UpdateInt32LE(kvp.Value.ShopRule.MinStationIndex);
+                hasher.UpdateByte(kvp.Value.ShopRule.UniquePerTrain ? (byte)1 : (byte)0);
+                hasher.UpdateInt32LE(kvp.Value.ShopRule.AllowedBiomes.Count);
+                for (int b = 0; b < kvp.Value.ShopRule.AllowedBiomes.Count; b++)
+                {
+                    hasher.UpdateInt32LE((int)kvp.Value.ShopRule.AllowedBiomes[b]);
+                }
                 WriteSyncedProperties(hasher, kvp.Value.SyncedProperties);
             }
 
@@ -50,6 +63,7 @@ namespace OnRailed.Runtime.Hashing
                 hasher.UpdateUtf8(kvp.Key.ToString());
                 hasher.UpdateSingleLE(kvp.Value.Footprint.X);
                 hasher.UpdateSingleLE(kvp.Value.Footprint.Y);
+                hasher.UpdateSingleLE(kvp.Value.OverheatThreshold);
                 WriteSyncedProperties(hasher, kvp.Value.SyncedProperties);
             }
 
@@ -71,6 +85,8 @@ namespace OnRailed.Runtime.Hashing
                 hasher.UpdateSingleLE(kvp.Value.Size.X);
                 hasher.UpdateSingleLE(kvp.Value.Size.Y);
                 hasher.UpdateSingleLE(kvp.Value.CollisionRadius);
+                hasher.UpdateInt32LE(kvp.Value.MaxHealth);
+                hasher.UpdateSingleLE(kvp.Value.MoveSpeed);
                 WriteSyncedProperties(hasher, kvp.Value.SyncedProperties);
             }
 
@@ -81,6 +97,8 @@ namespace OnRailed.Runtime.Hashing
                 hasher.UpdateUtf8(kvp.Key.ToString());
                 hasher.UpdateByte(kvp.Value.IsSolid ? (byte)1 : (byte)0);
                 hasher.UpdateByte(kvp.Value.IsBreakable ? (byte)1 : (byte)0);
+                hasher.UpdateInt32LE(kvp.Value.HitPoints);
+                hasher.UpdateUtf8(kvp.Value.DropItemId.ToString());
                 WriteSyncedProperties(hasher, kvp.Value.SyncedProperties);
             }
 
@@ -89,6 +107,7 @@ namespace OnRailed.Runtime.Hashing
             foreach (KeyValuePair<ResourceId, BiomeDefinition> kvp in registries.Biomes.Entries)
             {
                 hasher.UpdateUtf8(kvp.Key.ToString());
+                hasher.UpdateInt32LE((int)kvp.Value.VisualArchetype);
             }
 
             hasher.UpdateUtf8("registry:gamemodes");
@@ -103,6 +122,67 @@ namespace OnRailed.Runtime.Hashing
             foreach (KeyValuePair<ResourceId, WeatherDefinition> kvp in registries.Weather.Entries)
             {
                 hasher.UpdateUtf8(kvp.Key.ToString());
+            }
+
+            // M5: Wagon modules, static modifiers, and Lv.4+ upgrade tier definitions
+            hasher.UpdateUtf8("registry:wagon_modules");
+            hasher.UpdateInt32LE(registries.WagonModules.Count);
+            foreach (KeyValuePair<ResourceId, WagonModuleDefinition> kvp in registries.WagonModules.Entries)
+            {
+                WagonModuleDefinition m = kvp.Value;
+                hasher.UpdateUtf8(kvp.Key.ToString());
+                hasher.UpdateInt32LE(m.BoltPrice);
+                hasher.UpdateSingleLE(m.ShopWeight);
+                hasher.UpdateInt32LE(m.MaxPerWagon);
+                hasher.UpdateInt32LE(m.CompatibleWagons.Count);
+                for (int c = 0; c < m.CompatibleWagons.Count; c++)
+                {
+                    hasher.UpdateUtf8(m.CompatibleWagons[c].ToString());
+                }
+                WriteWagonStatSpecs(hasher, m.StatModifiers);
+                WriteSyncedProperties(hasher, m.SyncedProperties);
+            }
+
+            IReadOnlyList<LocomotiveModifierRule> locoMods = registries.Modifiers.LocomotiveRules;
+            hasher.UpdateUtf8("modifiers:locomotive");
+            hasher.UpdateInt32LE(locoMods.Count);
+            for (int i = 0; i < locoMods.Count; i++)
+            {
+                LocomotiveModifierRule r = locoMods[i];
+                hasher.UpdateUtf8(r.OwnerModId);
+                hasher.UpdateUtf8(r.TargetId.ToString());
+                hasher.UpdateInt32LE((int)r.Stat);
+                hasher.UpdateInt32LE((int)r.Operation);
+                hasher.UpdateSingleLE(r.Value);
+                hasher.UpdateInt32LE((int)r.Priority);
+            }
+
+            IReadOnlyList<WagonModifierRule> wagonMods = registries.Modifiers.WagonRules;
+            hasher.UpdateUtf8("modifiers:wagon");
+            hasher.UpdateInt32LE(wagonMods.Count);
+            for (int i = 0; i < wagonMods.Count; i++)
+            {
+                WagonModifierRule r = wagonMods[i];
+                hasher.UpdateUtf8(r.OwnerModId);
+                hasher.UpdateUtf8(r.TargetId.ToString());
+                hasher.UpdateInt32LE(r.OnlyAtLevel ?? 0);
+                hasher.UpdateInt32LE((int)r.Stat);
+                hasher.UpdateInt32LE((int)r.Operation);
+                hasher.UpdateSingleLE(r.Value);
+                hasher.UpdateInt32LE((int)r.Priority);
+            }
+
+            IReadOnlyList<RegisteredUpgradeTier> tiers = registries.Upgrades.Tiers;
+            hasher.UpdateUtf8("upgrades:tiers");
+            hasher.UpdateInt32LE(tiers.Count);
+            for (int i = 0; i < tiers.Count; i++)
+            {
+                RegisteredUpgradeTier t = tiers[i];
+                hasher.UpdateUtf8(t.OwnerModId);
+                hasher.UpdateUtf8(t.WagonId.ToString());
+                hasher.UpdateInt32LE(t.Level);
+                hasher.UpdateInt32LE(t.Definition.BoltPrice);
+                WriteWagonStatSpecs(hasher, t.Definition.StatModifiers);
             }
 
             // 2. Gameplay data JSONs (assets/data/**/*.json) for active "both" mods ONLY, sorted Ordinal by modId then normalized path
@@ -354,6 +434,18 @@ namespace OnRailed.Runtime.Hashing
             {
                 hasher.UpdateUtf8(props[i].Key);
                 hasher.UpdateInt32LE((int)props[i].Kind);
+            }
+        }
+
+        private static void WriteWagonStatSpecs(XxHash64 hasher, IReadOnlyList<WagonStatModifierSpec> specs)
+        {
+            int count = specs != null ? specs.Count : 0;
+            hasher.UpdateInt32LE(count);
+            for (int i = 0; i < count; i++)
+            {
+                hasher.UpdateInt32LE((int)specs[i].Stat);
+                hasher.UpdateInt32LE((int)specs[i].Operation);
+                hasher.UpdateSingleLE(specs[i].Value);
             }
         }
     }

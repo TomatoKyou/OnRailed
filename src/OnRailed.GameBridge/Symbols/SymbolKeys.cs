@@ -63,6 +63,43 @@ namespace OnRailed.GameBridge.Symbols
             public const string UiToggleWidget = "UiToggleWidget";
             public const string UiSliderWidget = "UiSliderWidget";
             public const string UiSelectWidget = "UiSelectWidget";
+
+            // M5 Gameplay, Content, Modifier, Upgrade & Module types
+            public const string SpatialBase = "SpatialBase";
+            public const string DynamicObjectBase = "DynamicObjectBase";
+            public const string PhysicsActorBase = "PhysicsActorBase";
+            public const string LocomotiveEngine = "LocomotiveEngine";
+            public const string SimContext = "SimContext";
+            public const string RenderContext = "RenderContext";
+            public const string LightSystem = "LightSystem";
+            public const string HudOverlayInterface = "HudOverlayInterface";
+            public const string PlayerEntity = "PlayerEntity";
+            public const string ShopOfferBase = "ShopOfferBase";
+            public const string ShopWagonOffer = "ShopWagonOffer";
+            public const string ShopUpgradeOffer = "ShopUpgradeOffer";
+            public const string CommodityItem = "CommodityItem";
+            public const string CommodityTypeEnum = "CommodityTypeEnum";
+            public const string RailTrack = "RailTrack";
+            public const string BridgeEntity = "BridgeEntity";
+            public const string DynamiteEntity = "DynamiteEntity";
+            public const string BucketEntity = "BucketEntity";
+            public const string TreeEntity = "TreeEntity";
+            public const string RockEntity = "RockEntity";
+            public const string TileCellBase = "TileCellBase";
+            public const string WaterTileCell = "WaterTileCell";
+            public const string TileGridCoord = "TileGridCoord";
+            public const string TileBreakEffect = "TileBreakEffect";
+            public const string ExplosionEffect = "ExplosionEffect";
+            public const string ArcLauncherEntity = "ArcLauncherEntity";
+            public const string ParticleEmitter = "ParticleEmitter";
+            public const string ParticlePresetEnum = "ParticlePresetEnum";
+            public const string SyncedPropCollector = "SyncedPropCollector";
+            public const string SyncedSlot = "SyncedSlot";
+            public const string SyncedPropFactory = "SyncedPropFactory";
+            public const string SyncedRateEnum = "SyncedRateEnum";
+            public const string RenderFlagsEnum = "RenderFlagsEnum";
+            public const string HudDrawer = "HudDrawer";
+            public const string ProgressBarStyleEnum = "ProgressBarStyleEnum";
         }
 
         public static class Methods
@@ -171,6 +208,68 @@ namespace OnRailed.GameBridge.Symbols
             public const string SettingsScreenGetMenus = "SettingsScreen.GetMenus";
             public const string SettingsScreenRegisterAccessibility = "SettingsScreen.RegisterAccessibility";
             public const string SettingsScreenOnClose = "SettingsScreen.OnClose";
+
+            // M5 Gameplay, Content, Modifier, Upgrade & Module methods
+            public const string WagonBaseCreateByType = "WagonBase.CreateByType";
+            public const string WagonBaseGetCachedMaxLevel = "WagonBase.GetCachedMaxLevel";
+            public const string WagonBaseGetCachedMaxLevelAlt = "WagonBase.GetCachedMaxLevelAlt";
+            public const string WagonBaseRecalculateAdjacency = "WagonBase.RecalculateAdjacency";
+            public const string WagonBaseTick = "WagonBase.Tick";
+            public const string WagonBaseOnAttached = "WagonBase.OnAttached";
+            public const string WagonBaseOnLevelChanged = "WagonBase.OnLevelChanged";
+            public const string WagonBaseOnInteract = "WagonBase.OnInteract";
+            public const string WagonBaseRenderModel = "WagonBase.RenderModel";
+            public const string WagonBaseEmitLight = "WagonBase.EmitLight";
+            public const string WagonBaseVisualUpdate = "WagonBase.VisualUpdate";
+            public const string WagonBaseGetTypeEnum = "WagonBase.GetTypeEnum";
+            public const string WagonBaseCanAcceptItem = "WagonBase.CanAcceptItem";
+            public const string WagonBaseCanAcceptCommodity = "WagonBase.CanAcceptCommodity";
+            public const string WagonBaseTryInsertItem = "WagonBase.TryInsertItem";
+            public const string WagonBaseExtractItemAt = "WagonBase.ExtractItemAt";
+            public const string WagonBaseLayoutChildren = "WagonBase.LayoutChildren";
+            public const string WagonBaseSetOverheat = "WagonBase.SetOverheat";
+            public const string WagonBaseSetMaxOverheat = "WagonBase.SetMaxOverheat";
+            public const string WagonBaseSetDestroyed = "WagonBase.SetDestroyed";
+            public const string WagonBaseIgnite = "WagonBase.Ignite";
+            public const string LocomotiveEngineTick = "LocomotiveEngine.Tick";
+            public const string TrainEntityGetMaxCarriages = "TrainEntity.GetMaxCarriages";
+            public const string TrainEntityGetCarriages = "TrainEntity.GetCarriages";
+            public const string TrainEntityGetLocomotive = "TrainEntity.GetLocomotive";
+            public const string TrainEntityCoolAll = "TrainEntity.CoolAll";
+            public const string TrainEntityExtinguishAll = "TrainEntity.ExtinguishAll";
+            public const string TrainEntityStartMoving = "TrainEntity.StartMoving";
+            public const string TrainEntityStopMoving = "TrainEntity.StopMoving";
+            public const string ShopWagonOfferRefresh = "ShopWagonOffer.Refresh";
+            public const string ShopUpgradeOfferRefresh = "ShopUpgradeOffer.Refresh";
+            public const string ShopUpgradeOfferCanApplyTo = "ShopUpgradeOffer.CanApplyTo";
+            public const string ShopUpgradeOfferApply = "ShopUpgradeOffer.Apply";
+            public const string ShopWagonOfferCtor = "ShopWagonOffer.Ctor";
+            public const string ShopUpgradeOfferCtor = "ShopUpgradeOffer.Ctor";
+            public const string SyncedCollectorAdd = "SyncedPropCollector.Add";
+            public const string EntityBaseCollectSynced = "EntityBase.CollectSynced";
+            public const string EntityBaseInitSynced = "EntityBase.InitSynced";
+            public const string EntityBaseDispose = "EntityBase.Dispose";
+            public const string EntityBaseAddChild = "EntityBase.AddChild";
+            public const string EntityBaseDestroy = "EntityBase.Destroy";
+            public const string GameModelDraw = "GameModel.Draw";
+            public const string GameModelDrawTinted = "GameModel.DrawTinted";
+            public const string LightSystemAddLight = "LightSystem.AddLight";
+            public const string CommodityItemCtor = "CommodityItem.Ctor";
+            public const string RailTrackCtor = "RailTrack.Ctor";
+            public const string BridgeEntityCtor = "BridgeEntity.Ctor";
+            public const string DynamiteEntityCtor = "DynamiteEntity.Ctor";
+            public const string BucketEntityCtor = "BucketEntity.Ctor";
+            public const string TreeEntityCtor = "TreeEntity.Ctor";
+            public const string RockEntityCtor = "RockEntity.Ctor";
+            public const string TileBreakEffectCtor = "TileBreakEffect.Ctor";
+            public const string ExplosionEffectCtor = "ExplosionEffect.Ctor";
+            public const string ArcLauncherEntityCtor = "ArcLauncherEntity.Ctor";
+            public const string ParticleEmitterCtor = "ParticleEmitter.Ctor";
+            public const string ParticleEmitterSetPreset = "ParticleEmitter.SetPreset";
+            public const string ParticleEmitterStart = "ParticleEmitter.Start";
+            public const string ParticleEmitterStop = "ParticleEmitter.Stop";
+            public const string ParticleEmitterUpdate = "ParticleEmitter.Update";
+            public const string ParticleEmitterDraw = "ParticleEmitter.Draw";
         }
 
         public static class Fields
@@ -195,6 +294,28 @@ namespace OnRailed.GameBridge.Symbols
             public const string UiToggleOnChanged = "UiToggleWidget.OnChanged";
             public const string UiSliderOnChanged = "UiSliderWidget.OnChanged";
             public const string UiSelectOnChanged = "UiSelectWidget.OnChanged";
+
+            // M5 Gameplay, Synced Slot & Entity fields
+            public const string WagonBaseMaxLevel = "WagonBase.MaxLevel";
+            public const string WagonBaseMaxLevelCache = "WagonBase.MaxLevelCache";
+            public const string WagonBaseModel = "WagonBase.Model";
+            public const string WagonBaseLevel = "WagonBase.Level";
+            public const string WagonBaseEffectiveLevel = "WagonBase.EffectiveLevel";
+            public const string WagonBaseOverheat = "WagonBase.Overheat";
+            public const string WagonBaseMaxOverheat = "WagonBase.MaxOverheat";
+            public const string WagonBaseFrontNeighbor = "WagonBase.FrontNeighbor";
+            public const string WagonBaseBackNeighbor = "WagonBase.BackNeighbor";
+            public const string WagonBaseTrain = "WagonBase.Train";
+            public const string WagonBaseDestroyed = "WagonBase.Destroyed";
+            public const string ShopOfferPrice = "ShopOfferBase.Price";
+            public const string ShopManagerOffers = "ShopManager.Offers";
+            public const string TrainSystemTrains = "TrainSystem.Trains";
+            public const string EntityBaseNetId = "EntityBase.NetId";
+            public const string EntityBaseIsHost = "EntityBase.IsHost";
+            public const string EntityBaseIsDisposed = "EntityBase.IsDisposed";
+            public const string EntityBaseOwnerPeer = "EntityBase.OwnerPeer";
+            public const string DynamicObjectModel = "DynamicObjectBase.Model";
+            public const string DynamicObjectBiome = "DynamicObjectBase.Biome";
         }
 
         public static readonly string[] RequiredTypes =
@@ -250,7 +371,42 @@ namespace OnRailed.GameBridge.Symbols
             Types.UiTextLabel,
             Types.UiToggleWidget,
             Types.UiSliderWidget,
-            Types.UiSelectWidget
+            Types.UiSelectWidget,
+            Types.SpatialBase,
+            Types.DynamicObjectBase,
+            Types.PhysicsActorBase,
+            Types.LocomotiveEngine,
+            Types.SimContext,
+            Types.RenderContext,
+            Types.LightSystem,
+            Types.HudOverlayInterface,
+            Types.PlayerEntity,
+            Types.ShopOfferBase,
+            Types.ShopWagonOffer,
+            Types.ShopUpgradeOffer,
+            Types.CommodityItem,
+            Types.CommodityTypeEnum,
+            Types.RailTrack,
+            Types.BridgeEntity,
+            Types.DynamiteEntity,
+            Types.BucketEntity,
+            Types.TreeEntity,
+            Types.RockEntity,
+            Types.TileCellBase,
+            Types.WaterTileCell,
+            Types.TileGridCoord,
+            Types.TileBreakEffect,
+            Types.ExplosionEffect,
+            Types.ArcLauncherEntity,
+            Types.ParticleEmitter,
+            Types.ParticlePresetEnum,
+            Types.SyncedPropCollector,
+            Types.SyncedSlot,
+            Types.SyncedPropFactory,
+            Types.SyncedRateEnum,
+            Types.RenderFlagsEnum,
+            Types.HudDrawer,
+            Types.ProgressBarStyleEnum
         };
 
         public static readonly string[] RequiredMethods =
@@ -339,7 +495,64 @@ namespace OnRailed.GameBridge.Symbols
             Methods.UiSelectWidgetGetIndex,
             Methods.SettingsScreenGetMenus,
             Methods.SettingsScreenRegisterAccessibility,
-            Methods.SettingsScreenOnClose
+            Methods.SettingsScreenOnClose,
+            Methods.WagonBaseCreateByType,
+            Methods.WagonBaseRecalculateAdjacency,
+            Methods.WagonBaseTick,
+            Methods.WagonBaseOnAttached,
+            Methods.WagonBaseOnLevelChanged,
+            Methods.WagonBaseOnInteract,
+            Methods.WagonBaseRenderModel,
+            Methods.WagonBaseEmitLight,
+            Methods.WagonBaseVisualUpdate,
+            Methods.WagonBaseGetTypeEnum,
+            Methods.WagonBaseCanAcceptItem,
+            Methods.WagonBaseTryInsertItem,
+            Methods.WagonBaseExtractItemAt,
+            Methods.WagonBaseLayoutChildren,
+            Methods.WagonBaseSetOverheat,
+            Methods.WagonBaseSetMaxOverheat,
+            Methods.WagonBaseSetDestroyed,
+            Methods.WagonBaseIgnite,
+            Methods.LocomotiveEngineTick,
+            Methods.TrainEntityGetMaxCarriages,
+            Methods.TrainEntityGetCarriages,
+            Methods.TrainEntityGetLocomotive,
+            Methods.TrainEntityCoolAll,
+            Methods.TrainEntityExtinguishAll,
+            Methods.TrainEntityStartMoving,
+            Methods.TrainEntityStopMoving,
+            Methods.ShopWagonOfferRefresh,
+            Methods.ShopUpgradeOfferRefresh,
+            Methods.ShopUpgradeOfferCanApplyTo,
+            Methods.ShopUpgradeOfferApply,
+            Methods.ShopWagonOfferCtor,
+            Methods.ShopUpgradeOfferCtor,
+            Methods.SyncedCollectorAdd,
+            Methods.EntityBaseCollectSynced,
+            Methods.EntityBaseInitSynced,
+            Methods.EntityBaseDispose,
+            Methods.EntityBaseAddChild,
+            Methods.EntityBaseDestroy,
+            Methods.GameModelDraw,
+            Methods.GameModelDrawTinted,
+            Methods.LightSystemAddLight,
+            Methods.CommodityItemCtor,
+            Methods.RailTrackCtor,
+            Methods.BridgeEntityCtor,
+            Methods.DynamiteEntityCtor,
+            Methods.BucketEntityCtor,
+            Methods.TreeEntityCtor,
+            Methods.RockEntityCtor,
+            Methods.TileBreakEffectCtor,
+            Methods.ExplosionEffectCtor,
+            Methods.ArcLauncherEntityCtor,
+            Methods.ParticleEmitterCtor,
+            Methods.ParticleEmitterSetPreset,
+            Methods.ParticleEmitterStart,
+            Methods.ParticleEmitterStop,
+            Methods.ParticleEmitterUpdate,
+            Methods.ParticleEmitterDraw
         };
 
         public static readonly string[] RequiredFields =
@@ -360,7 +573,21 @@ namespace OnRailed.GameBridge.Symbols
             Fields.SettingsScreenUiParser,
             Fields.UiToggleOnChanged,
             Fields.UiSliderOnChanged,
-            Fields.UiSelectOnChanged
+            Fields.UiSelectOnChanged,
+            Fields.WagonBaseMaxLevel,
+            Fields.WagonBaseModel,
+            Fields.WagonBaseLevel,
+            Fields.WagonBaseEffectiveLevel,
+            Fields.WagonBaseOverheat,
+            Fields.WagonBaseMaxOverheat,
+            Fields.WagonBaseFrontNeighbor,
+            Fields.WagonBaseBackNeighbor,
+            Fields.WagonBaseTrain,
+            Fields.WagonBaseDestroyed,
+            Fields.ShopOfferPrice,
+            Fields.ShopManagerOffers,
+            Fields.TrainSystemTrains,
+            Fields.EntityBaseOwnerPeer
         };
     }
 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using OnRailed.Api;
+using OnRailed.Api.Content;
 
 namespace OnRailed.Runtime.Network
 {
@@ -13,8 +14,43 @@ namespace OnRailed.Runtime.Network
         public const byte ChannelReliable = 182;
         public const byte ChannelUnreliable = 183;
 
+        /// <summary>Reserved internal channel on Event 182 carrying live vanilla wagon extension deltas.</summary>
+        public static readonly ResourceId WagonExtensionSyncChannel = new ResourceId("onrailed", "wagon_ext_sync");
+
         public static bool IsReservedOnRailedCode(byte eventCode) =>
             eventCode >= Handshake && eventCode <= ChannelUnreliable;
+    }
+
+    public sealed class SyncedWireValue
+    {
+        public SyncedPropertyValueKind Kind { get; set; }
+        public long RawBits { get; set; }
+
+        public static SyncedWireValue FromBool(bool v) => new SyncedWireValue { Kind = SyncedPropertyValueKind.Bool, RawBits = v ? 1L : 0L };
+        public static SyncedWireValue FromInt32(int v) => new SyncedWireValue { Kind = SyncedPropertyValueKind.Int32, RawBits = v };
+        public static SyncedWireValue FromUInt32(uint v) => new SyncedWireValue { Kind = SyncedPropertyValueKind.UInt32, RawBits = v };
+        public static SyncedWireValue FromInt64(long v) => new SyncedWireValue { Kind = SyncedPropertyValueKind.Int64, RawBits = v };
+        public static SyncedWireValue FromSingle(float v) => new SyncedWireValue { Kind = SyncedPropertyValueKind.Single, RawBits = BitConverter.DoubleToInt64Bits(v) };
+        public static SyncedWireValue FromDouble(double v) => new SyncedWireValue { Kind = SyncedPropertyValueKind.Double, RawBits = BitConverter.DoubleToInt64Bits(v) };
+
+        public bool AsBool() => RawBits != 0L;
+        public int AsInt32() => unchecked((int)RawBits);
+        public uint AsUInt32() => unchecked((uint)RawBits);
+        public long AsInt64() => RawBits;
+        public float AsSingle() => (float)BitConverter.Int64BitsToDouble(RawBits);
+        public double AsDouble() => BitConverter.Int64BitsToDouble(RawBits);
+    }
+
+    public sealed class VanillaCarriageExtensionWireEntry
+    {
+        public int TrainId { get; set; }
+        public int CarriageIndex { get; set; }
+        public int EntityNetId { get; set; }
+        public string WagonTypeId { get; set; } = string.Empty;
+        public int ExtendedLevel { get; set; }
+        public List<string> AttachedModules { get; set; } = new List<string>();
+        public Dictionary<string, SyncedWireValue> SyncedProperties { get; set; } =
+            new Dictionary<string, SyncedWireValue>(StringComparer.Ordinal);
     }
 
     public enum HandshakeFrameKind : byte
@@ -52,6 +88,8 @@ namespace OnRailed.Runtime.Network
         public Dictionary<ResourceId, int> BiomeIds { get; set; } = new Dictionary<ResourceId, int>();
         public Dictionary<string, Dictionary<string, string>> HostEnforcedConfigs { get; set; } =
             new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        public List<VanillaCarriageExtensionWireEntry> VanillaTrainExtensions { get; set; } =
+            new List<VanillaCarriageExtensionWireEntry>();
     }
 
     /// <summary>
@@ -266,8 +304,126 @@ namespace OnRailed.Runtime.Network
                     }
                 }
 
+                WriteWagonExtensionList(bw, frame.VanillaTrainExtensions);
+
                 return EnsureSizeLimit(ms.ToArray());
             }
+        }
+
+        public static byte[] EncodeWagonExtensionDelta(IReadOnlyList<VanillaCarriageExtensionWireEntry> entries)
+        {
+            using (var ms = new MemoryStream(256))
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8))
+            {
+                WriteWagonExtensionList(bw, entries);
+                return EnsureSizeLimit(ms.ToArray());
+            }
+        }
+
+        public static bool TryDecodeWagonExtensionDelta(byte[] payload, out List<VanillaCarriageExtensionWireEntry> entries)
+        {
+            entries = null;
+            if (payload == null || payload.Length < 4 || payload.Length > MaxPacketBytes)
+            {
+                return false;
+            }
+            try
+            {
+                using (var ms = new MemoryStream(payload, writable: false))
+                using (var br = new BinaryReader(ms, Encoding.UTF8))
+                {
+                    entries = ReadWagonExtensionList(br);
+                    return IsFullyConsumed(br);
+                }
+            }
+            catch
+            {
+                entries = null;
+                return false;
+            }
+        }
+
+        private static void WriteWagonExtensionList(BinaryWriter bw, IReadOnlyList<VanillaCarriageExtensionWireEntry> list)
+        {
+            int count = list != null ? list.Count : 0;
+            bw.Write(count);
+            for (int i = 0; i < count; i++)
+            {
+                VanillaCarriageExtensionWireEntry e = list[i] ?? new VanillaCarriageExtensionWireEntry();
+                bw.Write(e.TrainId);
+                bw.Write(e.CarriageIndex);
+                bw.Write(e.EntityNetId);
+                WriteString(bw, e.WagonTypeId);
+                bw.Write(e.ExtendedLevel);
+
+                int modCount = e.AttachedModules != null ? e.AttachedModules.Count : 0;
+                bw.Write(modCount);
+                for (int m = 0; m < modCount; m++)
+                {
+                    WriteString(bw, e.AttachedModules[m]);
+                }
+
+                var propKeys = e.SyncedProperties != null
+                    ? new List<string>(e.SyncedProperties.Keys)
+                    : new List<string>();
+                propKeys.Sort(StringComparer.Ordinal);
+                bw.Write(propKeys.Count);
+                for (int p = 0; p < propKeys.Count; p++)
+                {
+                    string key = propKeys[p];
+                    SyncedWireValue val = e.SyncedProperties[key] ?? new SyncedWireValue();
+                    WriteString(bw, key);
+                    bw.Write((byte)val.Kind);
+                    bw.Write(val.RawBits);
+                }
+            }
+        }
+
+        private static List<VanillaCarriageExtensionWireEntry> ReadWagonExtensionList(BinaryReader br)
+        {
+            int count = ReadBoundedCount(br, minEntryBytes: 24);
+            var list = new List<VanillaCarriageExtensionWireEntry>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var e = new VanillaCarriageExtensionWireEntry
+                {
+                    TrainId = br.ReadInt32(),
+                    CarriageIndex = br.ReadInt32(),
+                    EntityNetId = br.ReadInt32(),
+                    WagonTypeId = ReadString(br),
+                    ExtendedLevel = br.ReadInt32()
+                };
+
+                int modCount = ReadBoundedCount(br, minEntryBytes: 4);
+                for (int m = 0; m < modCount; m++)
+                {
+                    e.AttachedModules.Add(ReadString(br));
+                }
+
+                int propCount = ReadBoundedCount(br, minEntryBytes: 13);
+                for (int p = 0; p < propCount; p++)
+                {
+                    string key = ReadString(br);
+                    byte kindRaw = br.ReadByte();
+                    long rawBits = br.ReadInt64();
+                    if (string.IsNullOrEmpty(key) || !Enum.IsDefined(typeof(SyncedPropertyValueKind), (int)kindRaw))
+                    {
+                        throw new InvalidDataException("Invalid synced property entry in wagon extension wire payload.");
+                    }
+                    if (e.SyncedProperties.ContainsKey(key))
+                    {
+                        throw new InvalidDataException("Duplicate synced property key '" + key + "' in wagon extension wire payload.");
+                    }
+                    e.SyncedProperties[key] = new SyncedWireValue
+                    {
+                        Kind = (SyncedPropertyValueKind)kindRaw,
+                        RawBits = rawBits
+                    };
+                }
+
+                list.Add(e);
+            }
+            return list;
         }
 
         public static bool TryDecodeRegistrySync(byte[] buffer, int length, out RegistrySyncFrame frame)
@@ -329,6 +485,12 @@ namespace OnRailed.Runtime.Network
                             dict[key] = val;
                         }
                         f.HostEnforcedConfigs[modId] = dict;
+                    }
+
+                    // Optional trailing section for backward compatibility with M3 payloads
+                    if (br.BaseStream.Position < br.BaseStream.Length)
+                    {
+                        f.VanillaTrainExtensions = ReadWagonExtensionList(br);
                     }
 
                     if (!IsFullyConsumed(br)) return false;

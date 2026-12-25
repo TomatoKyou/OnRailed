@@ -920,6 +920,12 @@ namespace OnRailed.GameBridge.Symbols
                 allTypes,
                 typeByFullName);
 
+            ResolveM5GameplaySymbols(
+                map,
+                allTypes,
+                typeByFullName,
+                methodsByString);
+
             var missing = new List<string>();
             for (int i = 0; i < SymbolKeys.RequiredTypes.Length; i++)
             {
@@ -2354,6 +2360,10 @@ namespace OnRailed.GameBridge.Symbols
                 {
                     return true;
                 }
+                if (ins[i].OpCode == OpCodes.Ldc_I4_S && ins[i].Operand is sbyte sv && sv == value)
+                {
+                    return true;
+                }
             }
             return false;
         }
@@ -2459,6 +2469,1125 @@ namespace OnRailed.GameBridge.Symbols
                 IsStatic = isStatic,
                 FieldType = ToClrTypeName(fieldRef.FieldType)
             };
+        }
+
+        private static void ResolveM5GameplaySymbols(
+            SymbolMap map,
+            List<TypeDefinition> allTypes,
+            Dictionary<string, TypeDefinition> typeByFullName,
+            Dictionary<string, List<MethodDefinition>> methodsByString)
+        {
+            TypeDefinition GetResolved(string key)
+            {
+                if (map.Types.TryGetValue(key, out string clr))
+                {
+                    string cecil = clr.Replace('+', '/');
+                    if (typeByFullName.TryGetValue(cecil, out TypeDefinition td))
+                        return td;
+                }
+                return null;
+            }
+
+            TypeDefinition entityBase = GetResolved(SymbolKeys.Types.EntityBase);
+            TypeDefinition wagonBase = GetResolved(SymbolKeys.Types.WagonBase);
+            TypeDefinition locoBase = GetResolved(SymbolKeys.Types.LocomotiveBase);
+            TypeDefinition wagonTypeEnum = GetResolved(SymbolKeys.Types.WagonTypeEnum);
+            TypeDefinition trainType = GetResolved(SymbolKeys.Types.TrainEntity);
+            TypeDefinition trainSystem = GetResolved(SymbolKeys.Types.TrainSystem);
+            TypeDefinition shopManager = GetResolved(SymbolKeys.Types.ShopManager);
+            TypeDefinition gameModel = GetResolved(SymbolKeys.Types.GameModel);
+            TypeDefinition biomeEnum = GetResolved(SymbolKeys.Types.BiomeEnum);
+
+            // 1. Entity hierarchy: PhysicsActorBase (o.oi) -> DynamicObjectBase (n.nn) -> SpatialBase (M.Mc) -> EntityBase (j.jF)
+            TypeDefinition physicsBase = wagonBase != null && wagonBase.BaseType != null && typeByFullName.TryGetValue(wagonBase.BaseType.FullName, out TypeDefinition pb) ? pb : null;
+            TypeDefinition dynamicBase = physicsBase != null && physicsBase.BaseType != null && typeByFullName.TryGetValue(physicsBase.BaseType.FullName, out TypeDefinition db) ? db : null;
+            TypeDefinition spatialBase = dynamicBase != null && dynamicBase.BaseType != null && typeByFullName.TryGetValue(dynamicBase.BaseType.FullName, out TypeDefinition sb) ? sb : null;
+            RegisterType(map, SymbolKeys.Types.PhysicsActorBase, physicsBase);
+            RegisterType(map, SymbolKeys.Types.DynamicObjectBase, dynamicBase);
+            RegisterType(map, SymbolKeys.Types.SpatialBase, spatialBase);
+
+            // 2. Synced replication infrastructure (i.iG, i.Lq, i.iF, i.ic) from j.jF::A(ref iG)
+            if (entityBase != null)
+            {
+                MethodDefinition collectMethod = FindMethodPredicate(
+                    entityBase,
+                    m => !m.IsStatic && m.IsVirtual && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 1 && m.Parameters[0].ParameterType is ByReferenceType brt &&
+                         typeByFullName.ContainsKey(brt.ElementType.FullName));
+                if (collectMethod != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.EntityBaseCollectSynced, collectMethod);
+                    TypeDefinition collectorType = typeByFullName[((ByReferenceType)collectMethod.Parameters[0].ParameterType).ElementType.FullName];
+                    RegisterType(map, SymbolKeys.Types.SyncedPropCollector, collectorType);
+
+                    MethodDefinition addSlot = FindMethodPredicate(
+                        collectorType,
+                        m => !m.IsStatic && m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 1 &&
+                             typeByFullName.ContainsKey(m.Parameters[0].ParameterType.FullName));
+                    if (addSlot != null)
+                    {
+                        RegisterMethod(map, SymbolKeys.Methods.SyncedCollectorAdd, addSlot);
+                        RegisterType(map, SymbolKeys.Types.SyncedSlot, typeByFullName[addSlot.Parameters[0].ParameterType.FullName]);
+                    }
+                }
+
+                // EntityBase.InitSynced (F()): virtual void() that initializes BEE (LP<int>)
+                MethodDefinition initSynced = FindMethodPredicate(
+                    entityBase,
+                    m => !m.IsStatic && m.IsVirtual && !m.IsConstructor && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 && m.HasBody && m.Body.Instructions.Count >= 3 && m.Body.Instructions.Count <= 15 &&
+                         m.Body.Instructions[0].OpCode == OpCodes.Ldarg_0 &&
+                         CallsMethodContaining(m, "::A<System.Int32>("));
+                RegisterMethod(map, SymbolKeys.Methods.EntityBaseInitSynced, initSynced);
+
+                if (initSynced != null)
+                {
+                    var ins = initSynced.Body.Instructions;
+                    for (int i = 0; i < ins.Count; i++)
+                    {
+                        if (ins[i].OpCode == OpCodes.Call && ins[i].Operand is MethodReference mr && mr.IsGenericInstance)
+                        {
+                            if (typeByFullName.TryGetValue(mr.DeclaringType.FullName, out TypeDefinition factoryTd))
+                            {
+                                RegisterType(map, SymbolKeys.Types.SyncedPropFactory, factoryTd);
+                            }
+                            if (mr.Parameters.Count == 1 && typeByFullName.TryGetValue(mr.Parameters[0].ParameterType.FullName, out TypeDefinition rateTd) && rateTd.IsEnum)
+                            {
+                                RegisterType(map, SymbolKeys.Types.SyncedRateEnum, rateTd);
+                            }
+                        }
+                        if (ins[i].OpCode == OpCodes.Stfld && ins[i].Operand is FieldReference fr)
+                        {
+                            RegisterField(map, SymbolKeys.Fields.EntityBaseOwnerPeer, fr, isStatic: false);
+                        }
+                    }
+                }
+
+                // Dispose: virtual void m() calling DCr?.Invoke(this)
+                MethodDefinition disposeMethod = FindMethodPredicate(
+                    entityBase,
+                    m => !m.IsStatic && m.IsVirtual && !m.IsConstructor && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 && m.HasBody && m.Body.Instructions.Count >= 8 && m.Body.Instructions.Count <= 30 &&
+                         CallsMethodContaining(m, "::Invoke("));
+                RegisterMethod(map, SymbolKeys.Methods.EntityBaseDispose, disposeMethod);
+
+                // AddChild: non-virtual public void(EntityBase)
+                RegisterMethod(map, SymbolKeys.Methods.EntityBaseAddChild,
+                    FindMethodPredicate(entityBase, m => !m.IsStatic && !m.IsVirtual && m.IsPublic && !m.IsConstructor &&
+                        m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 1 &&
+                        string.Equals(m.Parameters[0].ParameterType.FullName, entityBase.FullName, StringComparison.Ordinal)));
+
+                // Destroy: public void(bool) calling Dispose (F(bool)), not the 4-instr setter E(bool)
+                RegisterMethod(map, SymbolKeys.Methods.EntityBaseDestroy,
+                    FindMethodPredicate(entityBase, m => !m.IsStatic && !m.IsVirtual && m.IsPublic && !m.IsConstructor &&
+                        m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 1 &&
+                        m.Parameters[0].ParameterType.FullName == "System.Boolean" &&
+                        m.HasBody && m.Body.Instructions.Count > 10 &&
+                        (disposeMethod == null || CallsExactMethod(m, disposeMethod))));
+            }
+
+            // 3. WagonBase methods & fields (P.PL)
+            TypeDefinition simCtx = null;
+            TypeDefinition renderCtx = null;
+            TypeDefinition lightSys = null;
+            TypeDefinition playerType = null;
+            TypeDefinition renderFlagsEnum = null;
+            TypeDefinition commodityItem = null;
+            TypeDefinition commodityTypeEnum = null;
+
+            if (wagonBase != null && wagonTypeEnum != null)
+            {
+                // GetTypeEnum: virtual HH()
+                MethodDefinition getTypeEnum = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.Parameters.Count == 0 &&
+                         string.Equals(m.ReturnType.FullName, wagonTypeEnum.FullName, StringComparison.Ordinal));
+                RegisterMethod(map, SymbolKeys.Methods.WagonBaseGetTypeEnum, getTypeEnum);
+
+                // CreateByType: static PL B(HH)
+                MethodDefinition createByType = FindMethodPredicate(
+                    wagonBase,
+                    m => m.IsStatic && m.Parameters.Count == 1 &&
+                         string.Equals(m.Parameters[0].ParameterType.FullName, wagonTypeEnum.FullName, StringComparison.Ordinal) &&
+                         string.Equals(m.ReturnType.FullName, wagonBase.FullName, StringComparison.Ordinal));
+                RegisterMethod(map, SymbolKeys.Methods.WagonBaseCreateByType, createByType);
+
+                // GetCachedMaxLevel: static int(HH) (two overloads A and a)
+                var maxLvlMethods = new List<MethodDefinition>();
+                for (int i = 0; i < wagonBase.Methods.Count; i++)
+                {
+                    MethodDefinition m = wagonBase.Methods[i];
+                    if (m.IsStatic && m.Parameters.Count == 1 &&
+                        string.Equals(m.Parameters[0].ParameterType.FullName, wagonTypeEnum.FullName, StringComparison.Ordinal) &&
+                        m.ReturnType.FullName == "System.Int32")
+                    {
+                        maxLvlMethods.Add(m);
+                    }
+                }
+                if (maxLvlMethods.Count >= 1) RegisterMethod(map, SymbolKeys.Methods.WagonBaseGetCachedMaxLevel, maxLvlMethods[0]);
+                if (maxLvlMethods.Count >= 2) RegisterMethod(map, SymbolKeys.Methods.WagonBaseGetCachedMaxLevelAlt, maxLvlMethods[1]);
+
+                // MaxLevelCache: static Dictionary<HH, int> (first one)
+                for (int i = 0; i < wagonBase.Fields.Count; i++)
+                {
+                    FieldDefinition fd = wagonBase.Fields[i];
+                    if (fd.IsStatic && fd.FieldType is GenericInstanceType git &&
+                        git.ElementType.FullName == "System.Collections.Generic.Dictionary`2" &&
+                        string.Equals(git.GenericArguments[0].FullName, wagonTypeEnum.FullName, StringComparison.Ordinal) &&
+                        git.GenericArguments[1].FullName == "System.Int32")
+                    {
+                        RegisterField(map, SymbolKeys.Fields.WagonBaseMaxLevelCache, fd, isStatic: true);
+                        break;
+                    }
+                }
+
+                // MaxLevel: public int field coD
+                for (int i = 0; i < wagonBase.Fields.Count; i++)
+                {
+                    FieldDefinition fd = wagonBase.Fields[i];
+                    if (!fd.IsStatic && fd.IsPublic && !fd.IsLiteral && fd.FieldType.FullName == "System.Int32")
+                    {
+                        RegisterField(map, SymbolKeys.Fields.WagonBaseMaxLevel, fd, isStatic: false);
+                        break;
+                    }
+                }
+
+                // Model field on DynamicObjectBase (CVo)
+                if (gameModel != null && dynamicBase != null)
+                {
+                    for (int i = 0; i < dynamicBase.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = dynamicBase.Fields[i];
+                        if (!fd.IsStatic && string.Equals(fd.FieldType.FullName, gameModel.FullName, StringComparison.Ordinal))
+                        {
+                            RegisterField(map, SymbolKeys.Fields.DynamicObjectModel, fd, isStatic: false);
+                            RegisterField(map, SymbolKeys.Fields.WagonBaseModel, fd, isStatic: false);
+                            break;
+                        }
+                    }
+                }
+
+                // Biome field on DynamicObjectBase (CVR)
+                if (biomeEnum != null && dynamicBase != null)
+                {
+                    for (int i = 0; i < dynamicBase.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = dynamicBase.Fields[i];
+                        if (!fd.IsStatic && string.Equals(fd.FieldType.FullName, biomeEnum.FullName, StringComparison.Ordinal))
+                        {
+                            RegisterField(map, SymbolKeys.Fields.DynamicObjectBiome, fd, isStatic: false);
+                            break;
+                        }
+                    }
+                }
+
+                // WagonBase.Tick: virtual void(Io) referencing "sfx_train_burning" or calling Nv ctor
+                MethodDefinition wagonTick = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 1 && m.HasBody && m.Body.Instructions.Count > 25 &&
+                         !m.Parameters[0].ParameterType.IsValueType &&
+                         typeByFullName.ContainsKey(m.Parameters[0].ParameterType.FullName));
+                if (wagonTick != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseTick, wagonTick);
+                    simCtx = typeByFullName[wagonTick.Parameters[0].ParameterType.FullName];
+                    RegisterType(map, SymbolKeys.Types.SimContext, simCtx);
+                }
+
+                // WagonBase.RenderModel: virtual void(Matrix, Matrix, ky, hS)
+                MethodDefinition renderModel = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 4 &&
+                         m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Matrix" &&
+                         m.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Matrix");
+                if (renderModel != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseRenderModel, renderModel);
+                    if (typeByFullName.TryGetValue(renderModel.Parameters[2].ParameterType.FullName, out renderCtx))
+                        RegisterType(map, SymbolKeys.Types.RenderContext, renderCtx);
+                    if (typeByFullName.TryGetValue(renderModel.Parameters[3].ParameterType.FullName, out renderFlagsEnum))
+                        RegisterType(map, SymbolKeys.Types.RenderFlagsEnum, renderFlagsEnum);
+                }
+
+                // WagonBase.VisualUpdate: override void c(ky)
+                if (renderCtx != null)
+                {
+                    MethodDefinition visUpdate = FindMethodPredicate(
+                        wagonBase,
+                        m => !m.IsStatic && m.IsVirtual && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 1 &&
+                             string.Equals(m.Parameters[0].ParameterType.FullName, renderCtx.FullName, StringComparison.Ordinal) &&
+                             m.HasBody && m.Body.Instructions.Count > 40);
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseVisualUpdate, visUpdate);
+                }
+
+                // WagonBase.EmitLight: virtual void(mO, float)
+                MethodDefinition emitLight = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 2 && m.Parameters[1].ParameterType.FullName == "System.Single" &&
+                         typeByFullName.ContainsKey(m.Parameters[0].ParameterType.FullName));
+                if (emitLight != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseEmitLight, emitLight);
+                    lightSys = typeByFullName[emitLight.Parameters[0].ParameterType.FullName];
+                    RegisterType(map, SymbolKeys.Types.LightSystem, lightSys);
+                    RegisterMethod(map, SymbolKeys.Methods.LightSystemAddLight,
+                        FindMethod(lightSys, null, false, "System.Void", "Microsoft.Xna.Framework.Vector3", "System.Single", "System.Single", "System.Single"));
+                }
+
+                // WagonBase.OnInteract: protected virtual bool A(bool, bool, PK)
+                MethodDefinition onInteract = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.IsFamily && m.ReturnType.FullName == "System.Boolean" &&
+                         m.Parameters.Count == 3 &&
+                         m.Parameters[0].ParameterType.FullName == "System.Boolean" &&
+                         m.Parameters[1].ParameterType.FullName == "System.Boolean" &&
+                         typeByFullName.ContainsKey(m.Parameters[2].ParameterType.FullName));
+                if (onInteract != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseOnInteract, onInteract);
+                    playerType = typeByFullName[onInteract.Parameters[2].ParameterType.FullName];
+                    RegisterType(map, SymbolKeys.Types.PlayerEntity, playerType);
+                }
+
+                // WagonBase.CanAcceptItem (C(nn)), CanAcceptCommodity (a(oN.A)), TryInsertItem (A(nn,bool)), ExtractItemAt (c(Vector3)), LayoutChildren (H())
+                if (dynamicBase != null)
+                {
+                    MethodDefinition canAccept = FindMethodPredicate(
+                        wagonBase,
+                        m => !m.IsStatic && m.IsVirtual && m.IsPublic && m.ReturnType.FullName == "System.Boolean" &&
+                             m.Parameters.Count == 1 &&
+                             string.Equals(m.Parameters[0].ParameterType.FullName, dynamicBase.FullName, StringComparison.Ordinal) &&
+                             !m.IsReuseSlot);
+                    // Fallback: reuse slot returning false with tiny body
+                    if (canAccept == null)
+                    {
+                        canAccept = FindMethodPredicate(
+                            wagonBase,
+                            m => !m.IsStatic && m.IsVirtual && m.IsPublic && m.ReturnType.FullName == "System.Boolean" &&
+                                 m.Parameters.Count == 1 &&
+                                 string.Equals(m.Parameters[0].ParameterType.FullName, dynamicBase.FullName, StringComparison.Ordinal) &&
+                                 m.HasBody && m.Body.Instructions.Count <= 4);
+                    }
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseCanAcceptItem, canAccept);
+
+                    MethodDefinition canAcceptComm = FindMethodPredicate(
+                        wagonBase,
+                        m => !m.IsStatic && m.IsVirtual && m.IsPublic && m.ReturnType.FullName == "System.Boolean" &&
+                             m.Parameters.Count == 1 &&
+                             typeByFullName.TryGetValue(m.Parameters[0].ParameterType.FullName, out TypeDefinition et) && et.IsEnum);
+                    if (canAcceptComm != null)
+                    {
+                        RegisterMethod(map, SymbolKeys.Methods.WagonBaseCanAcceptCommodity, canAcceptComm);
+                        commodityTypeEnum = typeByFullName[canAcceptComm.Parameters[0].ParameterType.FullName];
+                        RegisterType(map, SymbolKeys.Types.CommodityTypeEnum, commodityTypeEnum);
+                        if (commodityTypeEnum.DeclaringType != null)
+                        {
+                            commodityItem = commodityTypeEnum.DeclaringType;
+                            RegisterType(map, SymbolKeys.Types.CommodityItem, commodityItem);
+                            RegisterMethod(map, SymbolKeys.Methods.CommodityItemCtor,
+                                FindMethodPredicate(commodityItem, m => m.IsConstructor && !m.IsStatic && m.Parameters.Count == 2));
+                        }
+                    }
+
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseTryInsertItem,
+                        FindMethod(wagonBase, null, false, "System.Boolean", dynamicBase.FullName, "System.Boolean"));
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseExtractItemAt,
+                        FindMethod(dynamicBase, null, false, dynamicBase.FullName, "Microsoft.Xna.Framework.Vector3"));
+                }
+
+                // LayoutChildren (H()): virtual void() on SpatialBase
+                if (spatialBase != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseLayoutChildren,
+                        FindMethodPredicate(spatialBase, m => !m.IsStatic && m.IsVirtual && m.IsPublic && !m.IsConstructor &&
+                            m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0 &&
+                            m.HasBody && m.Body.Instructions.Count <= 3));
+                }
+
+                // Ignite (Bb()): protected virtual void() referencing "sfx_train_burning"
+                MethodDefinition igniteMethod = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.IsFamily && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 && ReferencesString(m, "sfx_train_burning"));
+                RegisterMethod(map, SymbolKeys.Methods.WagonBaseIgnite, igniteMethod);
+
+                // Destroyed setter (D(bool)) calls Ba() which references "sfx_train_explode"
+                MethodDefinition explodeMethod = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsVirtual && m.IsFamily && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 && ReferencesString(m, "sfx_train_explode"));
+                if (explodeMethod != null)
+                {
+                    MethodDefinition setDestroyed = FindMethodPredicate(
+                        wagonBase,
+                        m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Boolean" &&
+                             CallsExactMethod(m, explodeMethod));
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseSetDestroyed, setDestroyed);
+                    if (setDestroyed != null && setDestroyed.HasBody)
+                    {
+                        var ins = setDestroyed.Body.Instructions;
+                        for (int i = 0; i < ins.Count; i++)
+                        {
+                            if (ins[i].OpCode == OpCodes.Stfld && ins[i].Operand is FieldReference fr && fr.FieldType.FullName == "System.Boolean")
+                            {
+                                RegisterField(map, SymbolKeys.Fields.WagonBaseDestroyed, fr, isStatic: false);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // RecalculateAdjacency (BN()): calls A(PL, int) which checks isinst Supercharger, isinst Ghost, isinst QL!
+                MethodDefinition adjHelper = FindMethodPredicate(
+                    wagonBase,
+                    m => !m.IsStatic && m.IsPrivate && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 2 &&
+                         string.Equals(m.Parameters[0].ParameterType.FullName, wagonBase.FullName, StringComparison.Ordinal) &&
+                         m.Parameters[1].ParameterType.FullName == "System.Int32");
+                if (adjHelper != null)
+                {
+                    MethodDefinition recalcAdj = FindMethodPredicate(
+                        wagonBase,
+                        m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 0 && CallsExactMethod(m, adjHelper));
+                    RegisterMethod(map, SymbolKeys.Methods.WagonBaseRecalculateAdjacency, recalcAdj);
+
+                    // Find LocomotiveEngine (Q.QL) inside adjHelper: isinst deriving from LocomotiveBase (p.ps)
+                    if (locoBase != null && adjHelper.HasBody)
+                    {
+                        var ins = adjHelper.Body.Instructions;
+                        for (int i = 0; i < ins.Count; i++)
+                        {
+                            if (ins[i].OpCode == OpCodes.Isinst && ins[i].Operand is TypeReference tr &&
+                                typeByFullName.TryGetValue(tr.FullName, out TypeDefinition td) &&
+                                DerivesFrom(td, locoBase.FullName, typeByFullName))
+                            {
+                                RegisterType(map, SymbolKeys.Types.LocomotiveEngine, td);
+                                if (simCtx != null)
+                                {
+                                    RegisterMethod(map, SymbolKeys.Methods.LocomotiveEngineTick,
+                                        FindMethodPredicate(td, m => !m.IsStatic && m.IsVirtual && m.IsPublic &&
+                                            m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 1 &&
+                                            string.Equals(m.Parameters[0].ParameterType.FullName, simCtx.FullName, StringComparison.Ordinal) &&
+                                            (wagonTick == null || string.Equals(m.Name, wagonTick.Name, StringComparison.Ordinal))));
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    // Extract WagonBase.SetOverheat / SetMaxOverheat / Level / EffectiveLevel from setters
+                    if (wagonTick != null && wagonTick.HasBody)
+                    {
+                        var ins = wagonTick.Body.Instructions;
+                        for (int i = 0; i < ins.Count; i++)
+                        {
+                            if (ins[i].OpCode == OpCodes.Callvirt && ins[i].Operand is MethodReference mr &&
+                                string.Equals(mr.DeclaringType.FullName, wagonBase.FullName, StringComparison.Ordinal) &&
+                                mr.ReturnType.FullName == "System.Void" && mr.Parameters.Count == 1 &&
+                                mr.Parameters[0].ParameterType.FullName == "System.Single")
+                            {
+                                RegisterMethod(map, SymbolKeys.Methods.WagonBaseSetOverheat, ResolveMethodDefinition(mr, typeByFullName));
+                                break;
+                            }
+                        }
+                    }
+                    if (adjHelper.HasBody)
+                    {
+                        var ins = adjHelper.Body.Instructions;
+                        for (int i = 0; i < ins.Count; i++)
+                        {
+                            if ((ins[i].OpCode == OpCodes.Call || ins[i].OpCode == OpCodes.Callvirt) &&
+                                ins[i].Operand is MethodReference mr &&
+                                string.Equals(mr.DeclaringType.FullName, wagonBase.FullName, StringComparison.Ordinal) &&
+                                mr.ReturnType.FullName == "System.Void" && mr.Parameters.Count == 1 &&
+                                mr.Parameters[0].ParameterType.FullName == "System.Single")
+                            {
+                                RegisterMethod(map, SymbolKeys.Methods.WagonBaseSetMaxOverheat, ResolveMethodDefinition(mr, typeByFullName));
+                                break;
+                            }
+                        }
+                    }
+
+                    // Overheat & MaxOverheat fields
+                    for (int i = 0; i < wagonBase.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = wagonBase.Fields[i];
+                        if (fd.IsStatic || fd.FieldType.FullName != "System.Single") continue;
+                        if (fd.IsPrivate && !map.Fields.ContainsKey(SymbolKeys.Fields.WagonBaseOverheat))
+                        {
+                            // Wait to assign from SetOverheat method body below
+                        }
+                    }
+                    if (map.Methods.TryGetValue(SymbolKeys.Methods.WagonBaseSetOverheat, out MethodSymbol sohSym))
+                    {
+                        MethodDefinition sohDef = FindMethod(wagonBase, sohSym.Name, false, "System.Void", "System.Single");
+                        if (sohDef != null && sohDef.HasBody)
+                        {
+                            for (int i = 0; i < sohDef.Body.Instructions.Count; i++)
+                            {
+                                if (sohDef.Body.Instructions[i].OpCode == OpCodes.Stfld &&
+                                    sohDef.Body.Instructions[i].Operand is FieldReference fr &&
+                                    fr.FieldType.FullName == "System.Single")
+                                {
+                                    RegisterField(map, SymbolKeys.Fields.WagonBaseOverheat, fr, isStatic: false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (map.Methods.TryGetValue(SymbolKeys.Methods.WagonBaseSetMaxOverheat, out MethodSymbol smhSym))
+                    {
+                        MethodDefinition smhDef = FindMethod(wagonBase, smhSym.Name, false, "System.Void", "System.Single");
+                        if (smhDef != null && smhDef.HasBody)
+                        {
+                            for (int i = 0; i < smhDef.Body.Instructions.Count; i++)
+                            {
+                                if (smhDef.Body.Instructions[i].OpCode == OpCodes.Stfld &&
+                                    smhDef.Body.Instructions[i].Operand is FieldReference fr &&
+                                    fr.FieldType.FullName == "System.Single")
+                                {
+                                    RegisterField(map, SymbolKeys.Fields.WagonBaseMaxOverheat, fr, isStatic: false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Level (coF) & EffectiveLevel (cof): compiler-generated backing field for EffectiveLevel setter D(int), manual private field for Level setter c(int)
+                    var intSetters = new List<MethodDefinition>();
+                    for (int i = 0; i < wagonBase.Methods.Count; i++)
+                    {
+                        MethodDefinition m = wagonBase.Methods[i];
+                        if (!m.IsStatic && m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 1 &&
+                            m.Parameters[0].ParameterType.FullName == "System.Int32" && !m.IsConstructor)
+                        {
+                            intSetters.Add(m);
+                        }
+                    }
+                    for (int i = 0; i < intSetters.Count; i++)
+                    {
+                        MethodDefinition m = intSetters[i];
+                        if (m.IsPrivate && m.HasBody && m.Body.Instructions.Count <= 5)
+                        {
+                            for (int k = 0; k < m.Body.Instructions.Count; k++)
+                            {
+                                if (m.Body.Instructions[k].OpCode == OpCodes.Stfld &&
+                                    m.Body.Instructions[k].Operand is FieldReference fr)
+                                {
+                                    RegisterField(map, SymbolKeys.Fields.WagonBaseEffectiveLevel, fr, isStatic: false);
+                                    break;
+                                }
+                            }
+                        }
+                        else if (m.IsPublic && m.HasBody && m.Body.Instructions.Count > 10)
+                        {
+                            for (int k = 0; k < m.Body.Instructions.Count; k++)
+                            {
+                                if (m.Body.Instructions[k].OpCode == OpCodes.Stfld &&
+                                    m.Body.Instructions[k].Operand is FieldReference fr)
+                                {
+                                    RegisterField(map, SymbolKeys.Fields.WagonBaseLevel, fr, isStatic: false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // OnLevelChanged (BD()) is called directly from Level setter c(int)
+                    MethodDefinition levelSetter = intSetters.Find(m => m.IsPublic && m.HasBody && m.Body.Instructions.Count > 10);
+                    if (levelSetter != null)
+                    {
+                        MethodDefinition onLvlChanged = FindCalleeMatching(
+                            levelSetter,
+                            typeByFullName,
+                            m => !m.IsStatic && m.IsVirtual && m.IsFamily && m.DeclaringType == wagonBase &&
+                                 m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0);
+                        RegisterMethod(map, SymbolKeys.Methods.WagonBaseOnLevelChanged, onLvlChanged);
+                    }
+
+                    // OnAttached (Bc()): virtual void() called from TrainEntity.InsertWagon (A(int, PL))
+                    if (trainType != null)
+                    {
+                        MethodDefinition insertWagon = FindMethod(trainType, null, false, "System.Void", "System.Int32", wagonBase.FullName);
+                        if (insertWagon != null)
+                        {
+                            MethodDefinition onAttached = FindCalleeMatching(
+                                insertWagon,
+                                typeByFullName,
+                                m => !m.IsStatic && m.IsVirtual && m.IsPublic && m.DeclaringType == wagonBase &&
+                                     m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0);
+                            RegisterMethod(map, SymbolKeys.Methods.WagonBaseOnAttached, onAttached);
+
+                            // TrainEntity.at() sets FrontNeighbor (coJ) and BackNeighbor (coj) and Train (coK)
+                            MethodDefinition relink = FindCalleeMatching(
+                                insertWagon,
+                                typeByFullName,
+                                m => !m.IsStatic && m.IsPrivate && m.DeclaringType == trainType &&
+                                     m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0 &&
+                                     CallsExactMethod(m, recalcAdj));
+                            if (relink != null && relink.HasBody)
+                            {
+                                var setterCalls = new List<MethodDefinition>();
+                                foreach (Instruction ins in relink.Body.Instructions)
+                                {
+                                    if (ins.OpCode == OpCodes.Callvirt && ins.Operand is MethodReference mr &&
+                                        string.Equals(mr.DeclaringType.FullName, wagonBase.FullName, StringComparison.Ordinal) &&
+                                        mr.Parameters.Count == 1 &&
+                                        string.Equals(mr.Parameters[0].ParameterType.FullName, wagonBase.FullName, StringComparison.Ordinal))
+                                    {
+                                        MethodDefinition sDef = ResolveMethodDefinition(mr, typeByFullName);
+                                        if (sDef != null && !setterCalls.Contains(sDef)) setterCalls.Add(sDef);
+                                    }
+                                    if (ins.OpCode == OpCodes.Callvirt && ins.Operand is MethodReference tmr &&
+                                        string.Equals(tmr.DeclaringType.FullName, wagonBase.FullName, StringComparison.Ordinal) &&
+                                        tmr.Parameters.Count == 1 &&
+                                        string.Equals(tmr.Parameters[0].ParameterType.FullName, trainType.FullName, StringComparison.Ordinal))
+                                    {
+                                        MethodDefinition tSet = ResolveMethodDefinition(tmr, typeByFullName);
+                                        if (tSet != null && tSet.HasBody)
+                                        {
+                                            foreach (Instruction ti in tSet.Body.Instructions)
+                                            {
+                                                if (ti.OpCode == OpCodes.Stfld && ti.Operand is FieldReference tfr)
+                                                {
+                                                    RegisterField(map, SymbolKeys.Fields.WagonBaseTrain, tfr, isStatic: false);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (setterCalls.Count >= 1 && setterCalls[0].HasBody)
+                                {
+                                    foreach (Instruction fi in setterCalls[0].Body.Instructions)
+                                        if (fi.OpCode == OpCodes.Stfld && fi.Operand is FieldReference ffr)
+                                        { RegisterField(map, SymbolKeys.Fields.WagonBaseFrontNeighbor, ffr, isStatic: false); break; }
+                                }
+                                if (setterCalls.Count >= 2 && setterCalls[1].HasBody)
+                                {
+                                    foreach (Instruction bi in setterCalls[1].Body.Instructions)
+                                        if (bi.OpCode == OpCodes.Stfld && bi.Operand is FieldReference bfr)
+                                        { RegisterField(map, SymbolKeys.Fields.WagonBaseBackNeighbor, bfr, isStatic: false); break; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. TrainEntity methods (m.mF)
+            if (trainType != null && wagonBase != null)
+            {
+                string listWagonName = "System.Collections.Generic.List`1<" + wagonBase.FullName + ">";
+                RegisterMethod(map, SymbolKeys.Methods.TrainEntityGetCarriages, FindMethod(trainType, null, false, listWagonName));
+                RegisterMethod(map, SymbolKeys.Methods.TrainEntityGetMaxCarriages,
+                    FindMethodPredicate(trainType, m => !m.IsStatic && m.ReturnType.FullName == "System.Int32" &&
+                        m.Parameters.Count == 0 && m.HasBody && m.Body.Instructions.Count >= 15 && m.Body.Instructions.Count <= 55 &&
+                        ReferencesInt32(m, 11)));
+                if (locoBase != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.TrainEntityGetLocomotive, FindMethod(trainType, null, false, locoBase.FullName));
+                }
+                if (map.Methods.TryGetValue(SymbolKeys.Methods.WagonBaseSetOverheat, out MethodSymbol soh))
+                {
+                    MethodDefinition coolAll = FindMethodPredicate(
+                        trainType,
+                        m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Single" &&
+                             m.HasBody && CallsMethodContaining(m, "::" + soh.Name + "("));
+                    RegisterMethod(map, SymbolKeys.Methods.TrainEntityCoolAll, coolAll);
+
+                    MethodDefinition extAll = FindMethodPredicate(
+                        trainType,
+                        m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 0 && m.HasBody && m.Body.Instructions.Count <= 25 &&
+                             CallsMethodContaining(m, "::" + soh.Name + "("));
+                    RegisterMethod(map, SymbolKeys.Methods.TrainEntityExtinguishAll, extAll);
+                }
+
+                // StartMoving (av) / StopMoving (aV): public void() calling OnStartMoving/OnStopMoving on wagons
+                MethodDefinition startMove = FindMethodPredicate(
+                    trainType,
+                    m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                         m.Parameters.Count == 0 && ReferencesString(m, "./"));
+                RegisterMethod(map, SymbolKeys.Methods.TrainEntityStartMoving, startMove);
+
+                if (startMove != null)
+                {
+                    MethodDefinition stopMove = FindMethodPredicate(
+                        trainType,
+                        m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 0 && m.HasBody && m.Body.Instructions.Count >= 18 && m.Body.Instructions.Count <= 35 &&
+                             m != startMove && CallsMethodContaining(m, "::A(") &&
+                             ReferencesFieldType(m, listWagonName.Replace("System.Collections.Generic.List`1<", "").TrimEnd('>')) == false);
+                    // Reliable fallback: TrainEntity.c(bool) calls av() on true and aV() on false
+                    MethodDefinition setMoving = FindMethodPredicate(
+                        trainType,
+                        m => !m.IsStatic && m.IsPrivate && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Boolean" &&
+                             CallsExactMethod(m, startMove));
+                    if (setMoving != null && setMoving.HasBody)
+                    {
+                        foreach (Instruction ins in setMoving.Body.Instructions)
+                        {
+                            if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr &&
+                                string.Equals(mr.DeclaringType.FullName, trainType.FullName, StringComparison.Ordinal) &&
+                                mr.Parameters.Count == 0 && !string.Equals(mr.Name, startMove.Name, StringComparison.Ordinal))
+                            {
+                                RegisterMethod(map, SymbolKeys.Methods.TrainEntityStopMoving, ResolveMethodDefinition(mr, typeByFullName));
+                                break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        RegisterMethod(map, SymbolKeys.Methods.TrainEntityStopMoving, stopMove);
+                    }
+                }
+            }
+
+            // 5. TrainSystem.Trains field (N.NV::CPA)
+            if (trainSystem != null && trainType != null)
+            {
+                string listTrainName = "System.Collections.Generic.List`1<" + trainType.FullName + ">";
+                for (int i = 0; i < trainSystem.Fields.Count; i++)
+                {
+                    FieldDefinition fd = trainSystem.Fields[i];
+                    if (!fd.IsStatic && string.Equals(fd.FieldType.FullName, listTrainName, StringComparison.Ordinal))
+                    {
+                        RegisterField(map, SymbolKeys.Fields.TrainSystemTrains, fd, isStatic: false);
+                        break;
+                    }
+                }
+            }
+
+            // 6. Shop offers: ShopOfferBase (P.PW), ShopWagonOffer (Q.QD), ShopUpgradeOffer (Q.QO)
+            if (shopManager != null && wagonTypeEnum != null && wagonBase != null)
+            {
+                MethodDefinition genShop = map.Methods.TryGetValue(SymbolKeys.Methods.ShopGenerate, out MethodSymbol gs)
+                    ? FindMethod(shopManager, gs.Name, false, gs.ReturnType, gs.ParameterTypes.ToArray())
+                    : null;
+                TypeDefinition shopWagonOffer = null;
+                TypeDefinition shopUpgradeOffer = null;
+                if (genShop != null && genShop.HasBody)
+                {
+                    foreach (Instruction ins in genShop.Body.Instructions)
+                    {
+                        if (ins.OpCode == OpCodes.Newobj && ins.Operand is MethodReference ctorRef &&
+                            typeByFullName.TryGetValue(ctorRef.DeclaringType.FullName, out TypeDefinition td))
+                        {
+                            if (ctorRef.Parameters.Count == 4 &&
+                                string.Equals(ctorRef.Parameters[0].ParameterType.FullName, shopManager.FullName, StringComparison.Ordinal) &&
+                                ctorRef.Parameters[1].ParameterType.FullName == "System.Int32" &&
+                                string.Equals(ctorRef.Parameters[2].ParameterType.FullName, wagonTypeEnum.FullName, StringComparison.Ordinal) &&
+                                ctorRef.Parameters[3].ParameterType.FullName == "System.Int32")
+                            {
+                                shopWagonOffer = td;
+                                RegisterType(map, SymbolKeys.Types.ShopWagonOffer, shopWagonOffer);
+                            }
+                            else if (ctorRef.Parameters.Count == 4 &&
+                                string.Equals(ctorRef.Parameters[0].ParameterType.FullName, wagonTypeEnum.FullName, StringComparison.Ordinal) &&
+                                string.Equals(ctorRef.Parameters[3].ParameterType.FullName, shopManager.FullName, StringComparison.Ordinal))
+                            {
+                                shopUpgradeOffer = td;
+                                RegisterType(map, SymbolKeys.Types.ShopUpgradeOffer, shopUpgradeOffer);
+                            }
+                        }
+                    }
+                }
+
+                if (shopWagonOffer != null && shopWagonOffer.BaseType != null &&
+                    typeByFullName.TryGetValue(shopWagonOffer.BaseType.FullName, out TypeDefinition shopOfferBase))
+                {
+                    RegisterType(map, SymbolKeys.Types.ShopOfferBase, shopOfferBase);
+
+                    string listOfferName = "System.Collections.Generic.List`1<" + shopOfferBase.FullName + ">";
+                    for (int i = 0; i < shopManager.Fields.Count; i++)
+                    {
+                        FieldDefinition fd = shopManager.Fields[i];
+                        if (!fd.IsStatic && string.Equals(fd.FieldType.FullName, listOfferName, StringComparison.Ordinal))
+                        {
+                            RegisterField(map, SymbolKeys.Fields.ShopManagerOffers, fd, isStatic: false);
+                            break;
+                        }
+                    }
+
+                    // ShopOfferBase.Price (cQu): compiler-generated int field set by D(int)
+                    MethodDefinition priceSetter = FindMethodPredicate(
+                        shopOfferBase,
+                        m => !m.IsStatic && m.IsFamily && m.ReturnType.FullName == "System.Void" &&
+                             m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                             m.HasBody && m.Body.Instructions.Count <= 5);
+                    if (priceSetter != null)
+                    {
+                        foreach (Instruction ins in priceSetter.Body.Instructions)
+                        {
+                            if (ins.OpCode == OpCodes.Stfld && ins.Operand is FieldReference fr)
+                            {
+                                RegisterField(map, SymbolKeys.Fields.ShopOfferPrice, fr, isStatic: false);
+                                break;
+                            }
+                        }
+                    }
+
+                    RegisterMethod(map, SymbolKeys.Methods.ShopWagonOfferCtor,
+                        FindMethod(shopWagonOffer, ".ctor", false, "System.Void", shopManager.FullName, "System.Int32", wagonTypeEnum.FullName, "System.Int32"));
+                    RegisterMethod(map, SymbolKeys.Methods.ShopWagonOfferRefresh,
+                        FindMethodPredicate(shopWagonOffer, m => !m.IsStatic && m.IsVirtual && m.IsFamily &&
+                            m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0 &&
+                            m.HasBody && m.Body.Instructions.Count > 50));
+                }
+
+                if (shopUpgradeOffer != null)
+                {
+                    RegisterMethod(map, SymbolKeys.Methods.ShopUpgradeOfferCtor,
+                        FindMethod(shopUpgradeOffer, ".ctor", false, "System.Void", wagonTypeEnum.FullName, "System.Int32", "System.Int32", shopManager.FullName));
+                    RegisterMethod(map, SymbolKeys.Methods.ShopUpgradeOfferRefresh,
+                        FindMethodPredicate(shopUpgradeOffer, m => !m.IsStatic && m.IsVirtual && m.IsFamily &&
+                            m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0));
+                    RegisterMethod(map, SymbolKeys.Methods.ShopUpgradeOfferCanApplyTo,
+                        FindMethod(shopUpgradeOffer, null, false, "System.Boolean", wagonBase.FullName));
+                    RegisterMethod(map, SymbolKeys.Methods.ShopUpgradeOfferApply,
+                        FindMethodPredicate(shopUpgradeOffer, m => !m.IsStatic && m.IsVirtual && m.IsPublic &&
+                            m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 0 &&
+                            m.HasBody && m.Body.Instructions.Count >= 6 && m.Body.Instructions.Count <= 20));
+                }
+            }
+
+            // 7. World tiles, items, entities, particles, overlay & GameModel draw
+            if (gameModel != null && renderFlagsEnum != null)
+            {
+                RegisterMethod(map, SymbolKeys.Methods.GameModelDraw,
+                    FindMethodPredicate(gameModel, m => !m.IsStatic && m.Parameters.Count == 3 &&
+                        m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Matrix" &&
+                        string.Equals(m.Parameters[2].ParameterType.FullName, renderFlagsEnum.FullName, StringComparison.Ordinal)));
+                RegisterMethod(map, SymbolKeys.Methods.GameModelDrawTinted,
+                    FindMethodPredicate(gameModel, m => !m.IsStatic && m.Parameters.Count == 4 &&
+                        m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Matrix" &&
+                        m.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Vector4" &&
+                        string.Equals(m.Parameters[3].ParameterType.FullName, renderFlagsEnum.FullName, StringComparison.Ordinal)));
+            }
+
+            // HudOverlayInterface (J.JZ): interface with single void(RenderContext) method implemented by DynamiteWagon
+            if (renderCtx != null && map.Wagons.TryGetValue("dynamite", out string dynClr) &&
+                typeByFullName.TryGetValue(dynClr, out TypeDefinition dynWagon))
+            {
+                for (int i = 0; i < dynWagon.Interfaces.Count; i++)
+                {
+                    if (typeByFullName.TryGetValue(dynWagon.Interfaces[i].InterfaceType.FullName, out TypeDefinition ifaceTd) &&
+                        ifaceTd.IsInterface && ifaceTd.Methods.Count == 1 &&
+                        ifaceTd.Methods[0].Parameters.Count == 1 &&
+                        string.Equals(ifaceTd.Methods[0].Parameters[0].ParameterType.FullName, renderCtx.FullName, StringComparison.Ordinal))
+                    {
+                        RegisterType(map, SymbolKeys.Types.HudOverlayInterface, ifaceTd);
+                        break;
+                    }
+                }
+            }
+
+            // HudDrawer (h.hP) & ProgressBarStyleEnum (hr.A) from renderCtx.b()
+            if (renderCtx != null)
+            {
+                foreach (FieldDefinition fd in renderCtx.Fields)
+                {
+                    if (fd.IsStatic || !typeByFullName.TryGetValue(fd.FieldType.FullName, out TypeDefinition grTd)) continue;
+                    MethodDefinition getHud = FindMethodPredicate(
+                        grTd,
+                        m => !m.IsStatic && m.Parameters.Count == 0 &&
+                             typeByFullName.TryGetValue(m.ReturnType.FullName, out TypeDefinition hd) &&
+                             FindMethodPredicate(hd, hm => !hm.IsStatic &&
+                                 (hm.Parameters.Count == 5 || hm.Parameters.Count == 6) &&
+                                 hm.Parameters[0].ParameterType.FullName == "System.String" &&
+                                 hm.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3") != null);
+                    if (getHud != null && typeByFullName.TryGetValue(getHud.ReturnType.FullName, out TypeDefinition hudDrawer))
+                    {
+                        RegisterType(map, SymbolKeys.Types.HudDrawer, hudDrawer);
+                        MethodDefinition drawBar = FindMethodPredicate(
+                            hudDrawer,
+                            hm => !hm.IsStatic && hm.Parameters.Count == 4 &&
+                                  hm.Parameters[0].ParameterType.FullName == "System.Single" &&
+                                  hm.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3" &&
+                                  hm.Parameters[3].ParameterType.FullName == "System.Int32");
+                        if (drawBar != null && typeByFullName.TryGetValue(drawBar.Parameters[2].ParameterType.FullName, out TypeDefinition barEnum))
+                        {
+                            RegisterType(map, SymbolKeys.Types.ProgressBarStyleEnum, barEnum);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // RailTrack (o.or) resolved deterministically from TrainSystem::A(or, Vector3, mF, or, bool); fallback to "Track_1_straight" deriving from DynamicObjectBase
+            TypeDefinition railType = null;
+            if (trainSystem != null && trainType != null)
+            {
+                MethodDefinition placeRail = FindMethodPredicate(
+                    trainSystem,
+                    m => !m.IsStatic && m.ReturnType.FullName == "System.Boolean" &&
+                         m.Parameters.Count == 5 &&
+                         m.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3" &&
+                         string.Equals(m.Parameters[2].ParameterType.FullName, trainType.FullName, StringComparison.Ordinal) &&
+                         string.Equals(m.Parameters[0].ParameterType.FullName, m.Parameters[3].ParameterType.FullName, StringComparison.Ordinal) &&
+                         m.Parameters[4].ParameterType.FullName == "System.Boolean");
+                if (placeRail != null)
+                {
+                    typeByFullName.TryGetValue(placeRail.Parameters[0].ParameterType.FullName, out railType);
+                }
+            }
+            if (railType == null && dynamicBase != null && methodsByString.TryGetValue("Track_1_straight", out List<MethodDefinition> trackCallers))
+            {
+                for (int i = 0; i < trackCallers.Count; i++)
+                {
+                    TypeDefinition cand = trackCallers[i].DeclaringType;
+                    while (cand.DeclaringType != null) cand = cand.DeclaringType;
+                    if (DerivesFrom(cand, dynamicBase.FullName, typeByFullName))
+                    {
+                        railType = cand;
+                        break;
+                    }
+                }
+            }
+            if (railType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.RailTrack, railType);
+                RegisterMethod(map, SymbolKeys.Methods.RailTrackCtor, FindMethod(railType, ".ctor", false, "System.Void"));
+            }
+
+            // BridgeEntity (o.oM) from "sfx_bridge_build" caller or TileCellBase
+            TypeDefinition bridgeType = null;
+            if (methodsByString.TryGetValue("sfx_bridge_build", out List<MethodDefinition> bridgeCallers))
+            {
+                for (int i = 0; i < bridgeCallers.Count; i++)
+                {
+                    MethodDefinition bc = bridgeCallers[i];
+                    if (!bc.HasBody) continue;
+                    foreach (Instruction ins in bc.Body.Instructions)
+                    {
+                        if (ins.OpCode == OpCodes.Newobj && ins.Operand is MethodReference cr &&
+                            cr.Parameters.Count == 1 && cr.Parameters[0].ParameterType.FullName == "System.Boolean" &&
+                            typeByFullName.TryGetValue(cr.DeclaringType.FullName, out bridgeType))
+                        {
+                            RegisterType(map, SymbolKeys.Types.BridgeEntity, bridgeType);
+                            RegisterMethod(map, SymbolKeys.Methods.BridgeEntityCtor, ResolveMethodDefinition(cr, typeByFullName));
+                            break;
+                        }
+                    }
+                    if (bridgeType != null) break;
+                }
+            }
+
+            // DynamiteEntity (P.Pn) from "sfx_dynamite_timer"
+            TypeDefinition dynamiteType = FindOuterDeclaringTypeByString(methodsByString, "sfx_dynamite_timer");
+            if (dynamiteType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.DynamiteEntity, dynamiteType);
+                RegisterMethod(map, SymbolKeys.Methods.DynamiteEntityCtor,
+                    FindMethod(dynamiteType, ".ctor", false, "System.Void", "System.Int32"));
+
+                // ExplosionEffect (m.mU) instantiated in DynamiteEntity explode method
+                for (int i = 0; i < dynamiteType.Methods.Count; i++)
+                {
+                    MethodDefinition dm = dynamiteType.Methods[i];
+                    if (!dm.HasBody) continue;
+                    foreach (Instruction ins in dm.Body.Instructions)
+                    {
+                        if (ins.OpCode == OpCodes.Newobj && ins.Operand is MethodReference cr &&
+                            cr.Parameters.Count == 2 &&
+                            cr.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3" &&
+                            cr.Parameters[1].ParameterType.FullName == "System.Single" &&
+                            typeByFullName.TryGetValue(cr.DeclaringType.FullName, out TypeDefinition expTd))
+                        {
+                            RegisterType(map, SymbolKeys.Types.ExplosionEffect, expTd);
+                            RegisterMethod(map, SymbolKeys.Methods.ExplosionEffectCtor, ResolveMethodDefinition(cr, typeByFullName));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // BucketEntity (P.Pr) from "sfx_bucket_fill"
+            TypeDefinition bucketType = FindOuterDeclaringTypeByString(methodsByString, "sfx_bucket_fill");
+            if (bucketType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.BucketEntity, bucketType);
+                RegisterMethod(map, SymbolKeys.Methods.BucketEntityCtor, FindMethod(bucketType, ".ctor", false, "System.Void"));
+            }
+
+            // TreeEntity (P.PS) from "sfx_axe_wood" & RockEntity (P.PO) from "sfx_pickaxe_stone"
+            TypeDefinition treeType = FindOuterDeclaringTypeByString(methodsByString, "sfx_axe_wood");
+            if (treeType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.TreeEntity, treeType);
+                RegisterMethod(map, SymbolKeys.Methods.TreeEntityCtor, FindMethod(treeType, ".ctor", false, "System.Void"));
+            }
+            TypeDefinition rockType = FindOuterDeclaringTypeByString(methodsByString, "sfx_pickaxe_stone");
+            if (rockType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.RockEntity, rockType);
+                RegisterMethod(map, SymbolKeys.Methods.RockEntityCtor, FindMethod(rockType, ".ctor", false, "System.Void"));
+            }
+
+            // TileCellBase (N.NW) from "Snow" / "SpaceDust" static ctor
+            TypeDefinition tileCellType = FindOuterDeclaringTypeByString(methodsByString, "SpaceDust");
+            if (tileCellType != null)
+            {
+                RegisterType(map, SymbolKeys.Types.TileCellBase, tileCellType);
+            }
+
+            // WaterTileCell (o.oC) from trainSystem Bridge placement method (checks isinst oC)
+            if (tileCellType != null && bridgeCallers != null && bridgeCallers.Count > 0 && bridgeCallers[0].HasBody)
+            {
+                foreach (Instruction ins in bridgeCallers[0].Body.Instructions)
+                {
+                    if (ins.OpCode == OpCodes.Isinst && ins.Operand is TypeReference tr &&
+                        typeByFullName.TryGetValue(tr.FullName, out TypeDefinition wt) &&
+                        DerivesFrom(wt, tileCellType.FullName, typeByFullName))
+                    {
+                        RegisterType(map, SymbolKeys.Types.WaterTileCell, wt);
+                        break;
+                    }
+                }
+            }
+
+            // TileGridCoord (K.KF) & TileBreakEffect (N.Nv) from WagonBase.Tick
+            if (trainSystem != null)
+            {
+                MethodDefinition worldToTile = FindMethodPredicate(
+                    trainSystem,
+                    m => m.IsStatic && m.Parameters.Count == 1 &&
+                         m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Vector3" &&
+                         m.ReturnType.IsValueType &&
+                         typeByFullName.ContainsKey(m.ReturnType.FullName));
+                if (worldToTile != null && typeByFullName.TryGetValue(worldToTile.ReturnType.FullName, out TypeDefinition gridCoord))
+                {
+                    RegisterType(map, SymbolKeys.Types.TileGridCoord, gridCoord);
+                    if (entityBase != null)
+                    {
+                        for (int i = 0; i < allTypes.Count; i++)
+                        {
+                            TypeDefinition td = allTypes[i];
+                            if (!DerivesFrom(td, entityBase.FullName, typeByFullName)) continue;
+                            MethodDefinition ctor = FindMethod(td, ".ctor", false, "System.Void", gridCoord.FullName, "System.Boolean");
+                            if (ctor != null)
+                            {
+                                RegisterType(map, SymbolKeys.Types.TileBreakEffect, td);
+                                RegisterMethod(map, SymbolKeys.Methods.TileBreakEffectCtor, ctor);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ArcLauncherEntity (Q.QG+A) nested inside SlotWagon
+            if (map.Wagons.TryGetValue("slot", out string slotClr) &&
+                typeByFullName.TryGetValue(slotClr, out TypeDefinition slotTd) &&
+                spatialBase != null)
+            {
+                for (int i = 0; i < slotTd.NestedTypes.Count; i++)
+                {
+                    TypeDefinition nt = slotTd.NestedTypes[i];
+                    if (DerivesFrom(nt, spatialBase.FullName, typeByFullName))
+                    {
+                        RegisterType(map, SymbolKeys.Types.ArcLauncherEntity, nt);
+                        RegisterMethod(map, SymbolKeys.Methods.ArcLauncherEntityCtor, FindMethod(nt, ".ctor", false, "System.Void"));
+                        break;
+                    }
+                }
+            }
+
+            // ParticleEmitter (h.hG) & ParticlePresetEnum (h.hG+A) from WagonBase field coI
+            if (wagonBase != null)
+            {
+                for (int i = 0; i < wagonBase.Fields.Count; i++)
+                {
+                    FieldDefinition fd = wagonBase.Fields[i];
+                    if (fd.IsStatic || !fd.IsFamily) continue;
+                    if (!typeByFullName.TryGetValue(fd.FieldType.FullName, out TypeDefinition pType)) continue;
+                    if (pType.NestedTypes.Count >= 1 && pType.NestedTypes[0].IsEnum && pType.NestedTypes[0].Fields.Count >= 20)
+                    {
+                        RegisterType(map, SymbolKeys.Types.ParticleEmitter, pType);
+                        TypeDefinition pEnum = pType.NestedTypes[0];
+                        RegisterType(map, SymbolKeys.Types.ParticlePresetEnum, pEnum);
+                        RegisterMethod(map, SymbolKeys.Methods.ParticleEmitterCtor,
+                            FindMethodPredicate(pType, m => m.IsConstructor && !m.IsStatic &&
+                                m.Parameters.Count == 2 && m.Parameters[1].ParameterType.FullName == "System.Single"));
+                        RegisterMethod(map, SymbolKeys.Methods.ParticleEmitterSetPreset,
+                            FindMethodPredicate(pType, m => !m.IsStatic && m.IsPublic && m.ReturnType.FullName == "System.Void" &&
+                                m.Parameters.Count == 1 &&
+                                string.Equals(m.Parameters[0].ParameterType.FullName, pEnum.FullName, StringComparison.Ordinal) &&
+                                m.HasBody && m.Body.Instructions.Count > 20));
+                        var voidNoArg = new List<MethodDefinition>();
+                        for (int mIdx = 0; mIdx < pType.Methods.Count; mIdx++)
+                        {
+                            MethodDefinition pm = pType.Methods[mIdx];
+                            if (!pm.IsStatic && pm.IsPublic && !pm.IsConstructor && pm.ReturnType.FullName == "System.Void" &&
+                                pm.Parameters.Count == 0 && pm.HasBody && pm.Body.Instructions.Count <= 12)
+                            {
+                                voidNoArg.Add(pm);
+                            }
+                        }
+                        // h() Start calls asW.D(), A(true), a(false); I() Stop calls asW.d(), A(false) (no stfld int)
+                        for (int v = 0; v < voidNoArg.Count; v++)
+                        {
+                            MethodDefinition vm = voidNoArg[v];
+                            bool hasTrue = false;
+                            bool hasFalse = false;
+                            bool writesInt = false;
+                            foreach (Instruction ins in vm.Body.Instructions)
+                            {
+                                if (ins.OpCode == OpCodes.Ldc_I4_1) hasTrue = true;
+                                if (ins.OpCode == OpCodes.Ldc_I4_0) hasFalse = true;
+                                if (ins.OpCode == OpCodes.Stfld && ins.Operand is FieldReference wfr && wfr.FieldType.FullName == "System.Int32")
+                                    writesInt = true;
+                            }
+                            if (hasTrue && !writesInt && !map.Methods.ContainsKey(SymbolKeys.Methods.ParticleEmitterStart))
+                                RegisterMethod(map, SymbolKeys.Methods.ParticleEmitterStart, vm);
+                            else if (hasFalse && !hasTrue && !writesInt && !map.Methods.ContainsKey(SymbolKeys.Methods.ParticleEmitterStop))
+                                RegisterMethod(map, SymbolKeys.Methods.ParticleEmitterStop, vm);
+                        }
+                        if (simCtx != null)
+                        {
+                            RegisterMethod(map, SymbolKeys.Methods.ParticleEmitterUpdate,
+                                FindMethod(pType, null, false, "System.Void", simCtx.FullName, "System.Boolean"));
+                        }
+                        if (renderCtx != null)
+                        {
+                            foreach (FieldDefinition rfd in renderCtx.Fields)
+                            {
+                                if (!rfd.IsStatic && rfd.FieldType.FullName != "System.Single" && !rfd.FieldType.IsPrimitive)
+                                {
+                                    MethodDefinition drawM = FindMethod(pType, null, false, "System.Void", rfd.FieldType.FullName);
+                                    if (drawM != null)
+                                    {
+                                        RegisterMethod(map, SymbolKeys.Methods.ParticleEmitterDraw, drawM);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        private static bool ReferencesFieldType(MethodDefinition method, string typeFullName)
+        {
+            if (method == null || !method.HasBody) return false;
+            foreach (Instruction ins in method.Body.Instructions)
+            {
+                if ((ins.OpCode == OpCodes.Ldfld || ins.OpCode == OpCodes.Stfld) && ins.Operand is FieldReference fr &&
+                    fr.FieldType.FullName.IndexOf(typeFullName, StringComparison.Ordinal) >= 0)
+                    return true;
+            }
+            return false;
         }
 
         internal static string ToClrTypeName(TypeReference typeRef)
