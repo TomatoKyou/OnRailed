@@ -741,18 +741,43 @@ namespace OnRailed.GameBridge.Entities
             return cap > 0;
         }
 
-        public static bool OnWagonTryInsertItem(object instance, object nativeItem, bool layout)
-        {
-            if (nativeItem == null || !OnWagonCanAcceptItem(instance, nativeItem)) return false;
-            if (!SetParent(instance, nativeItem)) return false;
-            if (layout) OnWagonLayoutChildren(instance);
+        private static readonly HashSet<string> LoggedTryInsertCallers = new HashSet<string>();
 
-            if (instance is IModdedEntityProxy proxy && EntityStates.TryGetValue(instance, out EntityBehaviorState state) && state.Behavior is WagonBehavior wb)
+        public static bool OnWagonTryInsertItem(object instance, object nativeItem, bool flag)
+        {
+            bool canAccept = nativeItem != null && OnWagonCanAcceptItem(instance, nativeItem);
+            try
             {
-                try { wb.OnItemStored(GameWagonWrapper.Wrap(instance), GameItemStackWrapper.ClassifyItemId(nativeItem)); }
-                catch (Exception ex) { _logger?.Error("ModdedEntity: OnItemStored failed for '" + proxy.DefinitionId + "'.", ex); }
+                var st = new System.Diagnostics.StackTrace(1, false);
+                MethodBase f0 = st.FrameCount > 0 ? st.GetFrame(0).GetMethod() : null;
+                MethodBase f1 = st.FrameCount > 1 ? st.GetFrame(1).GetMethod() : null;
+                MethodBase f2 = st.FrameCount > 2 ? st.GetFrame(2).GetMethod() : null;
+                string caller =
+                    (f1 != null ? (f1.DeclaringType != null ? f1.DeclaringType.FullName + "::" + f1.Name : f1.Name) : "?") +
+                    " <- " +
+                    (f2 != null ? (f2.DeclaringType != null ? f2.DeclaringType.FullName + "::" + f2.Name : f2.Name) : "?");
+                string key = flag + "|" + caller;
+                if (LoggedTryInsertCallers.Add(key))
+                {
+                    Float3 wp = GetEntityWorldPosition(instance);
+                    Float3 ip = GetEntityWorldPosition(nativeItem);
+                    float dx = wp.X - ip.X;
+                    float dy = wp.Y - ip.Y;
+                    float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+                    ResourceId itemId = GameItemStackWrapper.ClassifyItemId(nativeItem);
+                    _logger?.Info(
+                        "ModdedEntity[Diag]: OnWagonTryInsertItem(flag=" + flag +
+                        ", canAccept=" + canAccept +
+                        ", item=" + itemId +
+                        ", dist=" + dist.ToString("F2") +
+                        ", via=" + (f0 != null ? f0.Name : "?") +
+                        ", caller=" + caller + ")");
+                }
             }
-            return true;
+            catch { }
+
+            // Temporary diagnostic guard: do not mutate parent until flag polarity (probe vs actual insert) is confirmed.
+            return canAccept;
         }
 
         public static object OnWagonExtractItemAt(object instance, Vector3 worldPos)
