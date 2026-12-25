@@ -115,6 +115,9 @@ namespace OnRailed.Runtime.Symbols
 
         [JsonProperty("parameterTypes")]
         public List<string> ParameterTypes { get; set; } = new List<string>();
+
+        [JsonProperty("genericArity", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public int GenericArity { get; set; }
     }
 
     public sealed class FieldSymbol

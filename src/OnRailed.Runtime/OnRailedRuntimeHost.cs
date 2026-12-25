@@ -8,6 +8,7 @@ using OnRailed.Api.Audio;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
 using OnRailed.Api.Localization;
+using OnRailed.Api.LowLevel;
 using OnRailed.Api.Modifiers;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
@@ -91,6 +92,12 @@ namespace OnRailed.Runtime
                 resolution);
             _activeSession = session;
 
+            string lowLevelBanner = session.FormatLowLevelActiveBanner(session.OrderedModMetadata);
+            if (!string.IsNullOrEmpty(lowLevelBanner))
+            {
+                _runtimeLogger.Info(lowLevelBanner);
+            }
+
             if (coreConfig.StrictModLoading && resolution.RejectedMods.Count > 0)
             {
                 _runtimeLogger.Fatal("strictModLoading is enabled and " + resolution.RejectedMods.Count + " mod(s) failed validation.");
@@ -153,6 +160,26 @@ namespace OnRailed.Runtime
                 IModRegistries scopedRegistries = session.Registries.CreateScopedRegistries(modId, mod.Metadata.Environment);
                 INetworkService scopedNetwork = session.Multiplayer.CreateScopedNetworkService(modId);
                 IModServiceRegistry scopedServices = session.ServiceRegistry.CreateScopedRegistry(modId);
+                ILowLevelModContext lazyLowLevel = null;
+                Func<ILowLevelModContext> lowLevelFactory = () =>
+                {
+                    if (!mod.Metadata.UsesLowLevelApi || session.LowLevelBackend == null)
+                    {
+                        return null;
+                    }
+                    if (lazyLowLevel == null)
+                    {
+                        lazyLowLevel = new LowLevelModContextImpl(
+                            modId,
+                            session.LowLevelBackend.CreateSymbolResolver(modId),
+                            session.LowLevelBackend.CreatePatchService(modId),
+                            session.Multiplayer.CreateScopedLowLevelNetworkService(modId),
+                            session.LowLevelSaveData.CreateScopedService(modId),
+                            session.LowLevelBackend.CreateRenderInputService(modId),
+                            session.LowLevelInterop.CreateScopedRegistry(modId));
+                    }
+                    return lazyLowLevel;
+                };
                 var context = new ModContextImpl(
                     mod.Metadata,
                     mod.DirectoryPath,
@@ -164,7 +191,8 @@ namespace OnRailed.Runtime
                     scopedServices,
                     session.Assets,
                     session.Audio,
-                    session.Localization);
+                    session.Localization,
+                    lowLevelFactory);
 
                 string fullModDir = Path.GetFullPath(mod.DirectoryPath)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -202,6 +230,7 @@ namespace OnRailed.Runtime
                         }
 
                         Assembly modAsm = Assembly.LoadFrom(fullDllPath);
+                        session.RegisterModAssembly(modAsm, mod.Metadata);
                         Type entryType = modAsm.GetType(typeName, throwOnError: true);
                         if (entryType.IsAbstract || entryType.IsInterface || !typeof(IModEntrypoint).IsAssignableFrom(entryType))
                         {
@@ -242,6 +271,9 @@ namespace OnRailed.Runtime
                     session.Registries.UnregisterAllForMod(modId);
                     session.Multiplayer.UnregisterAllChannelsForMod(modId);
                     session.ServiceRegistry.UnpublishAllForMod(modId);
+                    session.LowLevelInterop.UnpublishAllForMod(modId);
+                    session.LowLevelSaveData.UnregisterMod(modId);
+                    try { session.LowLevelBackend?.UnregisterAllForMod(modId); } catch { }
 
                     failedModIds.Add(modId);
                     CheckStrictAbort(session, logger, modId);
@@ -275,22 +307,54 @@ namespace OnRailed.Runtime
                 LoadedModHandle handle = LoadedMods[i];
                 try
                 {
+                    string modId = handle.Metadata.Id;
+                    ILowLevelModContext lazyPostLowLevel = null;
+                    Func<ILowLevelModContext> postLowLevelFactory = () =>
+                    {
+                        if (!handle.Metadata.UsesLowLevelApi || session.LowLevelBackend == null)
+                        {
+                            return null;
+                        }
+                        if (lazyPostLowLevel == null)
+                        {
+                            lazyPostLowLevel = new LowLevelModContextImpl(
+                                modId,
+                                session.LowLevelBackend.CreateSymbolResolver(modId),
+                                session.LowLevelBackend.CreatePatchService(modId),
+                                session.Multiplayer.CreateScopedLowLevelNetworkService(modId),
+                                session.LowLevelSaveData.CreateScopedService(modId),
+                                session.LowLevelBackend.CreateRenderInputService(modId),
+                                session.LowLevelInterop.CreateScopedRegistry(modId));
+                        }
+                        return lazyPostLowLevel;
+                    };
+
                     handle.Entrypoint.OnPostInitialize(new ModPostContextImpl(
-                        handle.Metadata.Id,
+                        modId,
                         handle.Logger,
                         loadedList,
-                        session.EventBus.CreateScopedBus(handle.Metadata.Id),
-                        session.Registries.CreateScopedRegistries(handle.Metadata.Id, handle.Metadata.Environment),
-                        session.Multiplayer.CreateScopedNetworkService(handle.Metadata.Id),
-                        session.ServiceRegistry.CreateScopedRegistry(handle.Metadata.Id),
+                        session.EventBus.CreateScopedBus(modId),
+                        session.Registries.CreateScopedRegistries(modId, handle.Metadata.Environment),
+                        session.Multiplayer.CreateScopedNetworkService(modId),
+                        session.ServiceRegistry.CreateScopedRegistry(modId),
                         session.Assets,
                         session.Audio,
-                        session.Localization));
+                        session.Localization,
+                        postLowLevelFactory));
                 }
                 catch (Exception ex)
                 {
-                    logger.Error("OnPostInitialize failed for mod '" + handle.Metadata.Id + "'.", ex);
-                    CheckStrictAbort(session, logger, handle.Metadata.Id);
+                    string modId = handle.Metadata.Id;
+                    logger.Error("OnPostInitialize failed for mod '" + modId + "'; rolling back mod hooks and registrations.", ex);
+                    try { handle.Entrypoint.OnShutdown(); } catch { }
+                    session.EventBus.UnsubscribeAllForMod(modId);
+                    session.Registries.UnregisterAllForMod(modId);
+                    session.Multiplayer.UnregisterAllChannelsForMod(modId);
+                    session.ServiceRegistry.UnpublishAllForMod(modId);
+                    session.LowLevelInterop.UnpublishAllForMod(modId);
+                    session.LowLevelSaveData.UnregisterMod(modId);
+                    try { session.LowLevelBackend?.UnregisterAllForMod(modId); } catch { }
+                    CheckStrictAbort(session, logger, modId);
                 }
             }
 
@@ -355,10 +419,12 @@ namespace OnRailed.Runtime
                 }
             }
 
+            try { _activeSession?.LowLevelBackend?.Shutdown(); } catch { }
             _activeSession?.Audio.Shutdown();
             _activeSession?.Multiplayer.ClearAllChannels();
             _activeSession?.EventBus.Clear();
             _activeSession?.ServiceRegistry.Clear();
+            _activeSession?.LowLevelInterop.Clear();
             _activeLogManager?.FlushAndClose();
         }
 
@@ -393,6 +459,7 @@ namespace OnRailed.Runtime
             public IAssetService Assets { get; }
             public IAudioService Audio { get; }
             public ILocalizationService Localization { get; }
+            private readonly Func<ILowLevelModContext> _lowLevelFactory;
 
             public ModContextImpl(
                 ModMetadata metadata,
@@ -405,7 +472,8 @@ namespace OnRailed.Runtime
                 IModServiceRegistry services,
                 IAssetService assets,
                 IAudioService audio,
-                ILocalizationService localization)
+                ILocalizationService localization,
+                Func<ILowLevelModContext> lowLevelFactory)
             {
                 Metadata = metadata;
                 ModDirectory = modDirectory;
@@ -418,6 +486,13 @@ namespace OnRailed.Runtime
                 Assets = assets;
                 Audio = audio;
                 Localization = localization;
+                _lowLevelFactory = lowLevelFactory;
+            }
+
+            public bool TryGetLowLevel(out ILowLevelModContext lowLevel)
+            {
+                lowLevel = _lowLevelFactory != null ? _lowLevelFactory() : null;
+                return lowLevel != null;
             }
         }
 
@@ -435,6 +510,7 @@ namespace OnRailed.Runtime
             public IAssetService Assets { get; }
             public IAudioService Audio { get; }
             public ILocalizationService Localization { get; }
+            private readonly Func<ILowLevelModContext> _lowLevelFactory;
 
             public ModPostContextImpl(
                 string modId,
@@ -446,7 +522,8 @@ namespace OnRailed.Runtime
                 IModServiceRegistry services,
                 IAssetService assets,
                 IAudioService audio,
-                ILocalizationService localization)
+                ILocalizationService localization,
+                Func<ILowLevelModContext> lowLevelFactory)
             {
                 ModId = modId;
                 Logger = logger;
@@ -458,6 +535,42 @@ namespace OnRailed.Runtime
                 Assets = assets;
                 Audio = audio;
                 Localization = localization;
+                _lowLevelFactory = lowLevelFactory;
+            }
+
+            public bool TryGetLowLevel(out ILowLevelModContext lowLevel)
+            {
+                lowLevel = _lowLevelFactory != null ? _lowLevelFactory() : null;
+                return lowLevel != null;
+            }
+        }
+
+        private sealed class LowLevelModContextImpl : ILowLevelModContext
+        {
+            public string ModId { get; }
+            public ILowLevelSymbolResolver Symbols { get; }
+            public ILowLevelPatchService Patches { get; }
+            public ILowLevelNetworkService RawNetwork { get; }
+            public ILowLevelSaveDataService RawSaveData { get; }
+            public ILowLevelRenderInputService RenderInput { get; }
+            public ILowLevelInteropRegistry Interop { get; }
+
+            public LowLevelModContextImpl(
+                string modId,
+                ILowLevelSymbolResolver symbols,
+                ILowLevelPatchService patches,
+                ILowLevelNetworkService rawNetwork,
+                ILowLevelSaveDataService rawSaveData,
+                ILowLevelRenderInputService renderInput,
+                ILowLevelInteropRegistry interop)
+            {
+                ModId = modId;
+                Symbols = symbols;
+                Patches = patches;
+                RawNetwork = rawNetwork;
+                RawSaveData = rawSaveData;
+                RenderInput = renderInput;
+                Interop = interop;
             }
         }
     }

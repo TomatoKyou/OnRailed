@@ -35,6 +35,9 @@ namespace OnRailed.Runtime.Manifest
         [JsonProperty("environment")]
         public string Environment { get; set; }
 
+        [JsonProperty("usesLowLevelApi")]
+        public bool UsesLowLevelApi { get; set; }
+
         [JsonProperty("entrypoints")]
         public ModEntrypoints Entrypoints { get; set; }
 
@@ -183,7 +186,8 @@ namespace OnRailed.Runtime.Manifest
                 Description,
                 Authors,
                 License,
-                parsedEnvironment);
+                parsedEnvironment,
+                UsesLowLevelApi);
         }
     }
 

@@ -7,6 +7,7 @@
   "authors": ["OnRailed"],
   "license": "MIT",
   "environment": "both",
+  "usesLowLevelApi": true,
   "entrypoints": {
     "main": [
       "OnRailed.Examples.HybridTrain.HybridTrainMod, HybridTrain.dll"

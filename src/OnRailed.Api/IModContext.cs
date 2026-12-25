@@ -4,6 +4,7 @@ using OnRailed.Api.Audio;
 using OnRailed.Api.Config;
 using OnRailed.Api.Events;
 using OnRailed.Api.Localization;
+using OnRailed.Api.LowLevel;
 using OnRailed.Api.Modifiers;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
@@ -60,6 +61,14 @@ namespace OnRailed.Api
 
         /// <summary>Gets the localization service integrated with vanilla <c>H.HU</c>.</summary>
         ILocalizationService Localization { get; }
+
+        /// <summary>
+        /// Attempts to retrieve the opt-in Low-Level Escape Hatch context for this mod.
+        /// Returns <c>true</c> only when <c>onrailed.mod.json</c> declares <c>"usesLowLevelApi": true</c> and the GameBridge backend is active.
+        /// </summary>
+        /// <param name="lowLevel">Receives the mod-scoped <see cref="ILowLevelModContext"/> when permitted, or <c>null</c> otherwise.</param>
+        /// <returns><c>true</c> if access was granted; otherwise <c>false</c>.</returns>
+        bool TryGetLowLevel(out ILowLevelModContext lowLevel);
     }
 
     /// <summary>
@@ -103,5 +112,13 @@ namespace OnRailed.Api
 
         /// <summary>Gets the localization service integrated with vanilla <c>H.HU</c>.</summary>
         ILocalizationService Localization { get; }
+
+        /// <summary>
+        /// Attempts to retrieve the opt-in Low-Level Escape Hatch context for this mod.
+        /// Returns <c>true</c> only when <c>onrailed.mod.json</c> declares <c>"usesLowLevelApi": true</c> and the GameBridge backend is active.
+        /// </summary>
+        /// <param name="lowLevel">Receives the mod-scoped <see cref="ILowLevelModContext"/> when permitted, or <c>null</c> otherwise.</param>
+        /// <returns><c>true</c> if access was granted; otherwise <c>false</c>.</returns>
+        bool TryGetLowLevel(out ILowLevelModContext lowLevel);
     }
 }

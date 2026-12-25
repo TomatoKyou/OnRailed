@@ -238,6 +238,7 @@ namespace OnRailed.GameBridge.Persistence
             if (!File.Exists(sidecarPath))
             {
                 _session.IdMapping.ResetToDefaults();
+                _session.LowLevelSaveData.ResetSessionState();
                 return;
             }
 
@@ -272,6 +273,7 @@ namespace OnRailed.GameBridge.Persistence
                 throw new InvalidDataException(errorReason);
             }
 
+            _session.ImportModCustomDataFromSave(sidecar.ModCustomData);
             _logger?.Info("SaveSidecar: Applied replay sidecar ID table from '" + sidecarPath + "' prior to stream deserialization.");
         }
 
@@ -285,6 +287,7 @@ namespace OnRailed.GameBridge.Persistence
             if (__2 == null && !_session.Multiplayer.IsClientSyncCompleted)
             {
                 _session.IdMapping.ResetToDefaults();
+                _session.LowLevelSaveData.ResetSessionState();
             }
         }
 
@@ -342,6 +345,7 @@ namespace OnRailed.GameBridge.Persistence
             if (!File.Exists(sidecarPath))
             {
                 _session.IdMapping.ResetToDefaults();
+                _session.LowLevelSaveData.ResetSessionState();
                 _session.Multiplayer.BroadcastUpdatedRegistrySync();
                 return true;
             }
@@ -381,6 +385,8 @@ namespace OnRailed.GameBridge.Persistence
                 PendingExtensions.Remove(__instance);
                 PendingExtensions.Add(__instance, sidecar.VanillaTrainExtensions);
             }
+
+            _session.ImportModCustomDataFromSave(sidecar.ModCustomData);
 
             // If Host loaded a save while verified multiplayer peers are already in the room, push updated Event 181 table!
             _session.Multiplayer.BroadcastUpdatedRegistrySync();

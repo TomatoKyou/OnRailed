@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using OnRailed.Api;
 using OnRailed.Api.Config;
@@ -12,6 +14,7 @@ using OnRailed.Runtime.Hashing;
 using OnRailed.Runtime.Loader;
 using OnRailed.Runtime.Localization;
 using OnRailed.Runtime.Logging;
+using OnRailed.Runtime.LowLevel;
 using OnRailed.Runtime.Network;
 using OnRailed.Runtime.Persistence;
 using OnRailed.Runtime.Registries;
@@ -30,6 +33,10 @@ namespace OnRailed.Runtime
         private readonly object _configSync = new object();
         private readonly Dictionary<string, JsonModConfig> _modConfigs =
             new Dictionary<string, JsonModConfig>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ModMetadata> _assemblyToMod =
+            new Dictionary<string, ModMetadata>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _modDirToLabel =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private volatile IReadOnlyList<ModMetadata> _initializedModMetadata = EmptyMods;
 
         // M5 hooks wired by GameBridge for live vanilla wagon extension persistence & Event 181/182 replication
@@ -40,6 +47,7 @@ namespace OnRailed.Runtime
         public Action<VanillaTrainExtensionsSaveData> PendingSaveExtensionRestorer { get; set; }
         public Func<Dictionary<string, Newtonsoft.Json.Linq.JToken>> ModCustomDataSaveSnapshotProvider { get; set; }
         public Action<Dictionary<string, Newtonsoft.Json.Linq.JToken>> ModCustomDataLoadHandler { get; set; }
+        public ILowLevelBridgeBackend LowLevelBackend { get; set; }
 
         public string GameRoot { get; }
         public SemVersion FrameworkVersion { get; }
@@ -48,6 +56,8 @@ namespace OnRailed.Runtime
         public LogManager LogManager { get; }
         public ModEventBus EventBus { get; }
         public ModServiceRegistry ServiceRegistry { get; }
+        public LowLevelInteropStore LowLevelInterop { get; }
+        public LowLevelSaveDataStore LowLevelSaveData { get; }
         public ModRegistryContainer Registries { get; }
         public ModAssetCatalog Assets { get; }
         public LocalizationManager Localization { get; }
@@ -79,6 +89,10 @@ namespace OnRailed.Runtime
             LogManager = logManager;
             EventBus = new ModEventBus(logManager.CreateLogger("EventBus"));
             ServiceRegistry = new ModServiceRegistry(logManager.CreateLogger("Services"));
+            LowLevelInterop = new LowLevelInteropStore(logManager.CreateLogger("Interop"));
+            LowLevelSaveData = new LowLevelSaveDataStore(logManager.CreateLogger("LowLevelSaveData"));
+            ModCustomDataSaveSnapshotProvider = LowLevelSaveData.ExportForSidecar;
+            ModCustomDataLoadHandler = LowLevelSaveData.ImportFromSidecar;
             Registries = new ModRegistryContainer(logManager.CreateLogger("Registries"));
             Assets = new ModAssetCatalog(logManager.CreateLogger("Assets"));
             Localization = new LocalizationManager(logManager.CreateLogger("Localization"));
@@ -96,6 +110,13 @@ namespace OnRailed.Runtime
                 DiscoveredMod mod = resolution.OrderedMods[i];
                 metadata.Add(mod.Metadata);
                 directories.Add(mod.DirectoryPath);
+                try
+                {
+                    string normDir = Path.GetFullPath(mod.DirectoryPath)
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    _modDirToLabel[normDir] = mod.Metadata.Id + "@" + mod.Metadata.Version + (mod.Metadata.UsesLowLevelApi ? "[LowLevel]" : string.Empty);
+                }
+                catch { }
                 if (mod.Metadata.Environment == ModEnvironment.Both)
                 {
                     hasBoth = true;
@@ -368,18 +389,138 @@ namespace OnRailed.Runtime
             return LogManager.CreateLogger(source);
         }
 
+        internal void RegisterModAssembly(Assembly assembly, ModMetadata metadata)
+        {
+            if (assembly == null || metadata == null) return;
+            string simpleName = assembly.GetName().Name;
+            if (string.IsNullOrEmpty(simpleName)) return;
+            lock (_configSync)
+            {
+                _assemblyToMod[simpleName] = metadata;
+            }
+        }
+
+        public void ImportModCustomDataFromSave(Dictionary<string, Newtonsoft.Json.Linq.JToken> modCustomData)
+        {
+            try
+            {
+                ModCustomDataLoadHandler?.Invoke(modCustomData);
+            }
+            catch (Exception ex)
+            {
+                CreateLogger("SaveSidecar").Error("Failed importing modCustomData from sidecar.", ex);
+                throw;
+            }
+        }
+
+        public string FormatLowLevelActiveBanner(IReadOnlyList<ModMetadata> mods = null)
+        {
+            IReadOnlyList<ModMetadata> list = mods ?? (InitializedModMetadata.Count > 0 ? InitializedModMetadata : OrderedModMetadata);
+            var lowLevelMods = new List<string>();
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].UsesLowLevelApi)
+                {
+                    lowLevelMods.Add(list[i].Id + "@" + list[i].Version);
+                }
+            }
+            if (lowLevelMods.Count == 0)
+            {
+                return null;
+            }
+            return "[LOW-LEVEL MODS ACTIVE: " + string.Join(", ", lowLevelMods) + "]";
+        }
+
+        public IReadOnlyList<string> DetectSuspectedModsInException(object exceptionObject)
+        {
+            var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (exceptionObject == null) return new string[0];
+
+            string text = exceptionObject.ToString() ?? string.Empty;
+            var allModAssemblies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            lock (_configSync)
+            {
+                foreach (KeyValuePair<string, ModMetadata> kvp in _assemblyToMod)
+                {
+                    allModAssemblies[kvp.Key] = kvp.Key + " (" + kvp.Value.Id + "@" + kvp.Value.Version +
+                                                (kvp.Value.UsesLowLevelApi ? ", LowLevel" : string.Empty) + ")";
+                }
+            }
+
+            try
+            {
+                Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < loaded.Length; i++)
+                {
+                    Assembly asm = loaded[i];
+                    if (asm.IsDynamic) continue;
+                    string loc;
+                    try { loc = asm.Location; } catch { continue; }
+                    if (string.IsNullOrEmpty(loc)) continue;
+                    foreach (KeyValuePair<string, string> dirEntry in _modDirToLabel)
+                    {
+                        if (loc.StartsWith(dirEntry.Key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string simple = asm.GetName().Name;
+                            if (!string.IsNullOrEmpty(simple) && !allModAssemblies.ContainsKey(simple))
+                            {
+                                allModAssemblies[simple] = simple + " (" + dirEntry.Value + ")";
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            var current = exceptionObject as Exception;
+            while (current != null)
+            {
+                if (current.TargetSite != null && current.TargetSite.DeclaringType != null)
+                {
+                    string asmName = current.TargetSite.DeclaringType.Assembly.GetName().Name;
+                    if (!string.IsNullOrEmpty(asmName) && allModAssemblies.TryGetValue(asmName, out string desc))
+                    {
+                        found.Add(desc);
+                    }
+                }
+                current = current.InnerException;
+            }
+
+            foreach (KeyValuePair<string, string> kvp in allModAssemblies)
+            {
+                if (text.IndexOf(kvp.Key + ".", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    text.IndexOf(kvp.Key + ".dll", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    found.Add(kvp.Value);
+                }
+            }
+
+            var result = new List<string>(found);
+            result.Sort(StringComparer.OrdinalIgnoreCase);
+            return result;
+        }
+
         public string WriteCrashReport(string context, object exceptionObject)
         {
             IReadOnlyList<ModMetadata> mods = InitializedModMetadata.Count > 0
                 ? InitializedModMetadata
                 : OrderedModMetadata;
 
+            string banner = FormatLowLevelActiveBanner(mods);
+            IReadOnlyList<string> activePatches = null;
+            try { activePatches = LowLevelBackend?.FormatActivePatchesReport(); } catch { }
+            IReadOnlyList<string> suspected = DetectSuspectedModsInException(exceptionObject);
+
             return LogManager.WriteCrashReport(
                 context,
                 exceptionObject,
                 GameBuildId,
                 FrameworkVersion.ToString(),
-                mods);
+                mods,
+                banner,
+                activePatches,
+                suspected);
         }
     }
 }

@@ -71,6 +71,19 @@ namespace OnRailed.Runtime.Logging
             string frameworkVersion,
             IReadOnlyList<ModMetadata> activeMods)
         {
+            return WriteCrashReport(context, exceptionObject, gameBuildId, frameworkVersion, activeMods, null, null, null);
+        }
+
+        public string WriteCrashReport(
+            string context,
+            object exceptionObject,
+            string gameBuildId,
+            string frameworkVersion,
+            IReadOnlyList<ModMetadata> activeMods,
+            string lowLevelBanner,
+            IReadOnlyList<string> activeScopedPatches,
+            IReadOnlyList<string> suspectedModAssemblies)
+        {
             string crashPath = null;
             lock (_sync)
             {
@@ -94,6 +107,10 @@ namespace OnRailed.Runtime.Logging
 
                     var sb = new StringBuilder();
                     sb.AppendLine("=== OnRailed Local Crash Report ===");
+                    if (!string.IsNullOrEmpty(lowLevelBanner))
+                    {
+                        sb.AppendLine(lowLevelBanner);
+                    }
                     sb.AppendLine("Timestamp: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"));
                     sb.AppendLine("Context: " + (context ?? "<unknown>"));
                     sb.AppendLine("OnRailed Version: " + (frameworkVersion ?? "<unknown>"));
@@ -107,12 +124,34 @@ namespace OnRailed.Runtime.Logging
                         for (int i = 0; i < activeMods.Count; i++)
                         {
                             ModMetadata mod = activeMods[i];
-                            sb.AppendLine("  - " + mod.Id + " v" + mod.Version + " (" + mod.Environment + ")");
+                            sb.AppendLine(
+                                "  - " + mod.Id + " v" + mod.Version +
+                                " (" + mod.Environment + (mod.UsesLowLevelApi ? ", LowLevel" : string.Empty) + ")");
                         }
                     }
                     else
                     {
                         sb.AppendLine("  (none)");
+                    }
+
+                    if (activeScopedPatches != null && activeScopedPatches.Count > 0)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine("Scoped Low-Level Harmony Patches (" + activeScopedPatches.Count + "):");
+                        for (int i = 0; i < activeScopedPatches.Count; i++)
+                        {
+                            sb.AppendLine("  - " + activeScopedPatches[i]);
+                        }
+                    }
+
+                    if (suspectedModAssemblies != null && suspectedModAssemblies.Count > 0)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine("Suspected Mod Assemblies in Exception (" + suspectedModAssemblies.Count + "):");
+                        for (int i = 0; i < suspectedModAssemblies.Count; i++)
+                        {
+                            sb.AppendLine("  - " + suspectedModAssemblies[i]);
+                        }
                     }
 
                     sb.AppendLine();

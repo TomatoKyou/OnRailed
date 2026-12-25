@@ -375,7 +375,9 @@ namespace OnRailed.GameBridge.Symbols
 
             if (type.IsArray)
             {
-                return FormatRuntimeType(type.GetElementType()) + "[]";
+                int rank = type.GetArrayRank();
+                string suffix = rank <= 1 ? "[]" : "[" + new string(',', rank - 1) + "]";
+                return FormatRuntimeType(type.GetElementType()) + suffix;
             }
 
             if (type.IsGenericType && !type.IsGenericTypeDefinition)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using OnRailed.Api;
 using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.Api.LowLevel;
 using OnRailed.Api.Modifiers;
 
 namespace OnRailed.Examples.HybridTrain
@@ -115,11 +116,21 @@ namespace OnRailed.Examples.HybridTrain
             // 5. Shop offer modifier (Family 6)
             context.Upgrades.RegisterShopOfferModifier(new HybridShopModifier(), EventPriority.Normal);
 
+            // 6. Register Low-Level custom anchor for initial train tail injection (opt-in usesLowLevelApi: true)
+            if (context.TryGetLowLevel(out ILowLevelModContext lowLevel))
+            {
+                InitialTrainTailPatch.RegisterAnchors(lowLevel, context.Logger);
+            }
+
             context.Logger.Info("HybridTrain initialized (omni_wagon, auto_cooler, static modifiers, Lv.4/Lv.5 tiers, shop modifier).");
         }
 
         public void OnPostInitialize(IModPostContext context)
         {
+            if (context.TryGetLowLevel(out ILowLevelModContext lowLevel))
+            {
+                InitialTrainTailPatch.ApplyPatches(lowLevel, context.Logger);
+            }
             context.Logger.Info("HybridTrain post-init complete (loaded mods=" + context.LoadedMods.Count + ").");
         }
 
@@ -270,7 +281,7 @@ namespace OnRailed.Examples.HybridTrain
             // Family 7: Dynamic tinted rotating submesh
             ColorRgba tint = _tank.Value < 0.3f ? new ColorRgba(255, 115, 76, 255) : new ColorRgba(102, 230, 255, 255);
             renderer.DrawModelTinted(
-                "BoxWagon_1",
+                HybridTrainMod.OmniModelId,
                 new Float3(0f, 0f, 0.95f),
                 new Float3(0f, 0f, _spinAngle),
                 new Float3(0.45f, 0.45f, 0.25f),
@@ -322,7 +333,7 @@ namespace OnRailed.Examples.HybridTrain
         {
             float pulse = 0.22f + 0.03f * (_coolant.Value / 100f);
             renderer.DrawModelTinted(
-                "TankWagon_1",
+                HybridTrainMod.CoolerModelId,
                 new Float3(0f, 0f, 1.25f),
                 Float3.Zero,
                 new Float3(pulse, pulse, pulse),

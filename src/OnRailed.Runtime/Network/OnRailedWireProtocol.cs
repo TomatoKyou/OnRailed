@@ -100,6 +100,7 @@ namespace OnRailed.Runtime.Network
         private static readonly byte[] Magic = { (byte)'O', (byte)'N', (byte)'R', (byte)'L' };
         public const byte ProtocolVersion = 1;
         public const int MaxPacketBytes = 190000;
+        public const int MaxChannelPayloadBytes = 48 * 1024;
         private const int MaxCollectionEntries = 16384;
         private const int MaxStringBytes = 65536;
 
@@ -506,20 +507,38 @@ namespace OnRailed.Runtime.Network
 
         public static byte[] EncodeChannelMessage(byte eventCode, ResourceId channel, byte[] payload)
         {
+            if (payload == null) payload = new byte[0];
+            return EncodeChannelMessage(eventCode, channel, new ArraySegment<byte>(payload, 0, payload.Length));
+        }
+
+        public static byte[] EncodeChannelMessage(byte eventCode, ResourceId channel, ArraySegment<byte> payload)
+        {
             if (eventCode != OnRailedEventCodes.ChannelReliable && eventCode != OnRailedEventCodes.ChannelUnreliable)
             {
                 throw new ArgumentOutOfRangeException(nameof(eventCode));
             }
             if (!channel.IsValid) throw new ArgumentException("Channel must be a valid ResourceId.", nameof(channel));
-            if (payload == null) payload = new byte[0];
+            if (payload.Array == null)
+            {
+                payload = new ArraySegment<byte>(new byte[0], 0, 0);
+            }
+            if (payload.Count > MaxChannelPayloadBytes)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(payload),
+                    "Channel payload (" + payload.Count + " bytes) exceeds limit (" + MaxChannelPayloadBytes + " bytes).");
+            }
 
-            using (var ms = new MemoryStream(32 + payload.Length))
+            using (var ms = new MemoryStream(32 + payload.Count))
             using (var bw = new BinaryWriter(ms, Encoding.UTF8))
             {
                 WriteHeader(bw, eventCode);
                 WriteString(bw, channel.ToString());
-                bw.Write(payload.Length);
-                bw.Write(payload, 0, payload.Length);
+                bw.Write(payload.Count);
+                if (payload.Count > 0)
+                {
+                    bw.Write(payload.Array, payload.Offset, payload.Count);
+                }
                 return EnsureSizeLimit(ms.ToArray());
             }
         }
@@ -544,7 +563,10 @@ namespace OnRailed.Runtime.Network
 
                     int payloadLen = br.ReadInt32();
                     long remaining = br.BaseStream.Length - br.BaseStream.Position;
-                    if (payloadLen < 0 || payloadLen > MaxPacketBytes || payloadLen != remaining)
+                    int maxAllowed = channel == OnRailedEventCodes.WagonExtensionSyncChannel
+                        ? MaxPacketBytes
+                        : MaxChannelPayloadBytes;
+                    if (payloadLen < 0 || payloadLen > maxAllowed || payloadLen != remaining)
                     {
                         return false;
                     }

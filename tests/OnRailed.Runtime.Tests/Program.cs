@@ -8,6 +8,7 @@ using OnRailed.Api;
 using OnRailed.Api.Config;
 using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.Api.LowLevel;
 using OnRailed.Api.Modifiers;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
@@ -30,6 +31,12 @@ using OnRailed.Runtime.Versioning;
 
 namespace OnRailed.Runtime.Tests
 {
+    public interface IDuckCalc
+    {
+        int Add(int a, int b);
+        string Echo(string msg);
+    }
+
     internal static class Program
     {
         private static int _passed;
@@ -68,6 +75,9 @@ namespace OnRailed.Runtime.Tests
             Run("DefineSynced<T> auto-probing, 14-prop cap & virtual HH byte allocation", TestSyncedProbeAndVirtualBytes);
             Run("GameplaySchemaHasher sensitivity to modifiers, Lv.4+ tiers & modules", TestGameplaySchemaHasherM5);
             Run("SaveSidecarMetadata v2 round-trip, v1 compat & missing module rejection", TestSaveSidecarV2AndCompat);
+            Run("M5.5 ModManifest usesLowLevelApi opt-in & CrashReport blame isolation", TestLowLevelManifestAndCrashReport);
+            Run("M5.5 LowLevelSaveDataStore JSON/binary round-trip, participants & reset", TestLowLevelSaveDataStore);
+            Run("M5.5 LowLevelInteropStore delegates, namespace guard, rollback & duck-typed proxy", TestLowLevelInteropStore);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -1494,6 +1504,174 @@ namespace OnRailed.Runtime.Tests
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        private sealed class TestSaveParticipant : LowLevelSaveDataParticipant
+        {
+            public int BeforeSaveCalls;
+            public int AfterLoadCalls;
+            public int ResetCalls;
+            public string LastLoadedJson;
+            public byte[] LastLoadedBytes;
+
+            public override void OnBeforeSave(ILowLevelSaveDataWriter writer)
+            {
+                BeforeSaveCalls++;
+                writer.SetJson("tier", "{\"research\":3}");
+                writer.SetBytes("blob", new byte[] { 10, 20, 30, 40 });
+            }
+
+            public override void OnAfterLoad(ILowLevelSaveDataReader reader)
+            {
+                AfterLoadCalls++;
+                reader.TryGetJson("tier", out LastLoadedJson);
+                reader.TryGetBytes("blob", out LastLoadedBytes);
+            }
+
+            public override void OnSessionReset()
+            {
+                ResetCalls++;
+            }
+        }
+
+        private sealed class DummyInteropTarget
+        {
+            public int Add(int a, int b) { return a + b; }
+            public string Echo(string msg) { return "echo:" + msg; }
+        }
+
+        private sealed class FakePatchBackend : OnRailed.Runtime.LowLevel.ILowLevelBridgeBackend
+        {
+            public ILowLevelSymbolResolver CreateSymbolResolver(string modId) => null;
+            public ILowLevelPatchService CreatePatchService(string modId) => null;
+            public ILowLevelRenderInputService CreateRenderInputService(string modId) => null;
+            public void UnregisterAllForMod(string modId) { }
+            public void Shutdown() { }
+            public IReadOnlyList<string> FormatActivePatchesReport() =>
+                new[] { "onrailed.mod.ll_mod [Postfix, priority=400] -> m.mF::aO()" };
+        }
+
+        private static void TestLowLevelManifestAndCrashReport()
+        {
+            ModManifest defaultManifest = JsonConvert.DeserializeObject<ModManifest>(
+                "{\"schemaVersion\":1,\"id\":\"normal_mod\",\"version\":\"1.0.0\",\"environment\":\"both\"}");
+            Assert(defaultManifest.TryValidate(out SemVersion v1, out ModEnvironment e1, out _), "Normal manifest should validate.");
+            ModMetadata meta1 = defaultManifest.ToMetadata(v1, e1);
+            Assert(!meta1.UsesLowLevelApi, "UsesLowLevelApi must default to false.");
+
+            ModManifest llManifest = JsonConvert.DeserializeObject<ModManifest>(
+                "{\"schemaVersion\":1,\"id\":\"ll_mod\",\"version\":\"2.3.4\",\"environment\":\"both\",\"usesLowLevelApi\":true}");
+            Assert(llManifest.TryValidate(out SemVersion v2, out ModEnvironment e2, out _), "LowLevel manifest should validate.");
+            ModMetadata meta2 = llManifest.ToMetadata(v2, e2);
+            Assert(meta2.UsesLowLevelApi, "UsesLowLevelApi must be true when set.");
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_ll_crash_" + Guid.NewGuid().ToString("N"));
+            LogManager logMgr = null;
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                CoreConfig cfg = CoreConfig.LoadOrCreate(tempDir);
+                logMgr = LogManager.Initialize(tempDir, LogLevel.Info, 2, null);
+                var res = new ModResolutionResult(new List<DiscoveredMod>(), new List<RejectedMod>(), new List<string>());
+                var session = new RuntimeSession(tempDir, new SemVersion(0, 1, 0), "13338815", cfg, logMgr, res);
+                session.SetInitializedMods(new List<ModMetadata> { meta1, meta2 });
+                session.LowLevelBackend = new FakePatchBackend();
+                session.RegisterModAssembly(typeof(Program).Assembly, meta2);
+
+                Assert(session.FormatLowLevelActiveBanner() == "[LOW-LEVEL MODS ACTIVE: ll_mod@2.3.4]",
+                    "Unexpected banner: " + session.FormatLowLevelActiveBanner());
+
+                Exception boom;
+                try { throw new InvalidOperationException("simulated boom"); }
+                catch (Exception caught) { boom = caught; }
+                string crashFile = session.WriteCrashReport("UnitTest", boom);
+                Assert(!string.IsNullOrEmpty(crashFile) && File.Exists(crashFile), "Crash file should be written.");
+                string content = File.ReadAllText(crashFile);
+                Assert(content.Contains("[LOW-LEVEL MODS ACTIVE: ll_mod@2.3.4]"), "Crash report missing Low-Level banner.");
+                Assert(content.Contains("onrailed.mod.ll_mod [Postfix, priority=400] -> m.mF::aO()"), "Crash report missing scoped patch list.");
+                Assert(content.Contains("Suspected Mod Assemblies in Exception"), "Crash report missing suspected mod assemblies section.");
+            }
+            finally
+            {
+                logMgr?.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestLowLevelSaveDataStore()
+        {
+            var store = new LowLevelSaveDataStore(null);
+            ILowLevelSaveDataService modA = store.CreateScopedService("mod_a");
+            var participant = new TestSaveParticipant();
+            using (modA.RegisterParticipant(participant))
+            {
+                modA.SetJson("legacy", "42");
+                AssertThrows<JsonReaderException>(() => modA.SetJson("bad", "{not json"), "Invalid JSON must fail immediately.");
+
+                Dictionary<string, JToken> exported = store.ExportForSidecar();
+                Assert(participant.BeforeSaveCalls == 1, "OnBeforeSave should fire once.");
+                Assert(exported.ContainsKey("mod_a"), "mod_a section missing.");
+
+                // Save v2 round-trip through SaveSidecarMetadata
+                SaveSidecarMetadata sc = SaveSidecarMetadata.Create(
+                    "0.1.0", "13338815", new List<ModMetadata>(), new Dictionary<ushort, ResourceId>(), new Dictionary<int, ResourceId>(), null, exported);
+                string tempFile = Path.Combine(Path.GetTempPath(), "onrailed_ll_save_" + Guid.NewGuid().ToString("N") + ".json");
+                try
+                {
+                    sc.SaveAtomic(tempFile);
+                    SaveSidecarMetadata reloaded = SaveSidecarMetadata.Load(tempFile);
+
+                    store.ResetSessionState();
+                    Assert(participant.ResetCalls == 1 && !modA.TryGetJson("tier", out _), "Reset must clear session data.");
+
+                    store.ImportFromSidecar(reloaded.ModCustomData);
+                    Assert(participant.AfterLoadCalls == 1, "OnAfterLoad should fire once.");
+                    Assert(participant.LastLoadedJson != null && participant.LastLoadedJson.Contains("3"), "JSON round-trip mismatch.");
+                    Assert(participant.LastLoadedBytes != null && participant.LastLoadedBytes.SequenceEqual(new byte[] { 10, 20, 30, 40 }), "Binary round-trip mismatch.");
+                }
+                finally
+                {
+                    try { File.Delete(tempFile); } catch { }
+                }
+
+                // Raw hand-written v2 JObject compatibility
+                var raw = new Dictionary<string, JToken> { ["mod_a"] = JObject.Parse("{\"globalResearchTier\":7}") };
+                store.ImportFromSidecar(raw);
+                Assert(modA.TryGetJson("globalResearchTier", out string rawVal) && rawVal == "7", "Raw v2 object should be readable via TryGetJson.");
+            }
+        }
+
+        private static void TestLowLevelInteropStore()
+        {
+            var store = new LowLevelInteropStore(null);
+            ILowLevelInteropRegistry modA = store.CreateScopedRegistry("mod_a");
+            ILowLevelInteropRegistry modB = store.CreateScopedRegistry("mod_b");
+
+            var fnId = new ResourceId("mod_a", "sum");
+            var objId = new ResourceId("mod_a", "calc");
+            var mapId = new ResourceId("mod_a", "calc_map");
+
+            AssertThrows<InvalidOperationException>(() => modB.ExportDelegate(fnId, new Func<int, int, int>((a, b) => a + b)), "Foreign namespace must throw.");
+            modA.ExportDelegate(fnId, new Func<int, int, int>((a, b) => a + b));
+            AssertThrows<InvalidOperationException>(() => modA.ExportDelegate(fnId, new Func<int, int, int>((a, b) => a - b)), "Duplicate endpoint must throw.");
+
+            Assert(modB.TryImportDelegate(fnId, out Func<int, int, int> importedFn) && importedFn(3, 4) == 7, "Typed delegate import failed.");
+            Assert(Equals(modB.Invoke(fnId, new object[] { 5, 6 }), 11), "Dynamic invoke failed.");
+
+            modA.ExportObject(objId, new DummyInteropTarget());
+            Assert(modB.TryImportDuckTyped(objId, out IDuckCalc objProxy), "Object duck-typed proxy failed.");
+            Assert(objProxy.Add(8, 9) == 17 && objProxy.Echo("hi") == "echo:hi", "Object proxy invocation mismatch.");
+
+            modA.ExportMap(mapId, new Dictionary<string, object>
+            {
+                ["Add"] = new Func<int, int, int>((a, b) => a * b),
+                ["Echo"] = new Func<string, string>(s => "map:" + s)
+            });
+            Assert(modB.TryImportDuckTyped(mapId, out IDuckCalc mapProxy), "Map duck-typed proxy failed.");
+            Assert(mapProxy.Add(3, 5) == 15 && mapProxy.Echo("ok") == "map:ok", "Map proxy invocation mismatch.");
+
+            store.UnpublishAllForMod("mod_a");
+            Assert(!modB.Contains(fnId) && !modB.Contains(objId) && !modB.Contains(mapId), "Rollback must remove all endpoints for mod_a.");
         }
 
         private static void AssertThrows<T>(Action action, string message) where T : Exception

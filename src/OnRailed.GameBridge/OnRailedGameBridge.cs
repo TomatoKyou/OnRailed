@@ -8,6 +8,7 @@ using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.Events;
 using OnRailed.GameBridge.Isolation;
 using OnRailed.GameBridge.Localization;
+using OnRailed.GameBridge.LowLevel;
 using OnRailed.GameBridge.Modifiers;
 using OnRailed.GameBridge.Network;
 using OnRailed.GameBridge.Persistence;
@@ -25,6 +26,8 @@ namespace OnRailed.GameBridge
         private static RuntimeSession _session;
         private static SymbolBindingManager _symbols;
         private static DynamicEntityTypeGenerator _entityGenerator;
+        private static Assembly _unrailedPcAssembly;
+        private static byte[] _rawUnrailedPcBytes;
         private static IModLogger _logger;
         private static Action _onDeferredBootReady;
         private static bool _deferredInstalled;
@@ -42,6 +45,8 @@ namespace OnRailed.GameBridge
             if (unrailedPcAssembly == null) throw new ArgumentNullException(nameof(unrailedPcAssembly));
 
             _session = session;
+            _unrailedPcAssembly = unrailedPcAssembly;
+            _rawUnrailedPcBytes = rawUnrailedPcBytes;
             _onDeferredBootReady = onDeferredBootReady;
             _logger = session.CreateLogger("GameBridge");
             _harmony = new Harmony(GameBridgeHarmonyId);
@@ -190,12 +195,19 @@ namespace OnRailed.GameBridge
                     throw new InvalidOperationException("Essential UiDslAndConfigScreenHooks (L.Lg::D / H.Ha) failed to install.");
                 }
 
+                var llSymbolService = new LowLevelSymbolService(_session, _symbols, _unrailedPcAssembly, _rawUnrailedPcBytes, _logger);
+                var llPatchManager = new LowLevelPatchManager(_symbols, _logger);
+                var llRenderInput = new LowLevelRenderInputHooks();
+                int llHookCount = LowLevelRenderInputHooks.Install(_harmony, _symbols, _logger);
+                _session.LowLevelBackend = new GameBridgeLowLevelBackend(llSymbolService, llPatchManager, llRenderInput);
+
                 _logger.Info(
                     "OnRailed.GameBridge phase 2 complete (" + total +
                     " deferred safety isolation patch(es), " + eventHookCount + " EventBus hook(s), " +
                     photonSyncCount + " Photon sync hook(s), " + sidecarCount + " save sidecar hook(s), " +
                     (assetHookCount + audioHookCount + locHookCount + uiHookCount) + " M4 asset/audio/loc/UI hook(s), " +
-                    m5HookCount + " M5 modifier/upgrade/shop/module hook(s) applied).");
+                    m5HookCount + " M5 modifier/upgrade/shop/module hook(s), " +
+                    llHookCount + " M5.5 low-level render/input hook(s) applied).");
             }
             catch (Exception ex)
             {

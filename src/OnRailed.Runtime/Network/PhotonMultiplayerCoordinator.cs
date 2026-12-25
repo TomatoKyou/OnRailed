@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using OnRailed.Api;
 using OnRailed.Api.Events;
+using OnRailed.Api.LowLevel;
 using OnRailed.Api.Network;
 using OnRailed.Runtime.Versioning;
 
@@ -74,6 +75,13 @@ namespace OnRailed.Runtime.Network
             if (string.IsNullOrWhiteSpace(modId))
                 throw new ArgumentException("modId must be non-empty.", nameof(modId));
             return new ScopedNetworkService(this, modId);
+        }
+
+        public ILowLevelNetworkService CreateScopedLowLevelNetworkService(string modId)
+        {
+            if (string.IsNullOrWhiteSpace(modId))
+                throw new ArgumentException("modId must be non-empty.", nameof(modId));
+            return new ScopedLowLevelNetworkService(this, modId);
         }
 
         public bool IsPeerVerified(int peerId)
@@ -322,7 +330,8 @@ namespace OnRailed.Runtime.Network
             _session.IdMapping.ResetToDefaults();
             _session.ClearAllRemoteConfigOverrides();
             _session.ClearRemoteVanillaTrainExtensions();
-            _logger?.Info("NetSync: Disconnected from multiplayer session; restored default registry IDs, local configs, and cleared remote wagon extensions.");
+            _session.LowLevelSaveData.ResetSessionState();
+            _logger?.Info("NetSync: Disconnected from multiplayer session; restored default registry IDs, local configs, save state, and cleared remote wagon extensions.");
         }
 
         public void BroadcastWagonExtensionDelta(IReadOnlyList<VanillaCarriageExtensionWireEntry> deltaEntries)
@@ -999,6 +1008,12 @@ namespace OnRailed.Runtime.Network
 
         private void SendOnChannel(string modId, ResourceId channel, byte[] payload, NetworkDelivery delivery, int? targetPeerId, bool toHostOnly)
         {
+            byte[] safePayload = payload ?? new byte[0];
+            SendOnChannel(modId, channel, new ArraySegment<byte>(safePayload, 0, safePayload.Length), delivery, targetPeerId, toHostOnly);
+        }
+
+        private void SendOnChannel(string modId, ResourceId channel, ArraySegment<byte> payload, NetworkDelivery delivery, int? targetPeerId, bool toHostOnly)
+        {
             ValidateModChannelNamespace(modId, channel);
 
             if (!_session.RequiresMultiplayerIsolation)
@@ -1024,7 +1039,7 @@ namespace OnRailed.Runtime.Network
                 ? OnRailedEventCodes.ChannelReliable
                 : OnRailedEventCodes.ChannelUnreliable;
             bool reliable = delivery == NetworkDelivery.Reliable;
-            byte[] packet = OnRailedWireProtocol.EncodeChannelMessage(code, channel, payload ?? new byte[0]);
+            byte[] packet = OnRailedWireProtocol.EncodeChannelMessage(code, channel, payload);
 
             int localPeerId = transport.LocalPeerId;
             if (toHostOnly)
@@ -1203,6 +1218,77 @@ namespace OnRailed.Runtime.Network
 
             public void Broadcast(ResourceId channel, byte[] payload, NetworkDelivery delivery = NetworkDelivery.Reliable) =>
                 _root.SendOnChannel(_modId, channel, payload, delivery, targetPeerId: null, toHostOnly: false);
+        }
+
+        private sealed class ScopedLowLevelNetworkService : ILowLevelNetworkService
+        {
+            private readonly PhotonMultiplayerCoordinator _root;
+            private readonly string _modId;
+
+            public ScopedLowLevelNetworkService(PhotonMultiplayerCoordinator root, string modId)
+            {
+                _root = root;
+                _modId = modId;
+            }
+
+            public bool IsConnected
+            {
+                get
+                {
+                    IPhotonTransportAdapter t = _root.GetTransport();
+                    return t != null && t.IsConnected;
+                }
+            }
+
+            public bool IsHost
+            {
+                get
+                {
+                    IPhotonTransportAdapter t = _root.GetTransport();
+                    return t != null && t.IsHost;
+                }
+            }
+
+            public int LocalPeerId
+            {
+                get
+                {
+                    IPhotonTransportAdapter t = _root.GetTransport();
+                    return t != null ? t.LocalPeerId : -1;
+                }
+            }
+
+            public int MaxPayloadBytes
+            {
+                get { return OnRailedWireProtocol.MaxChannelPayloadBytes; }
+            }
+
+            public IDisposable RegisterHandler(ushort subChannelId, LowLevelRawMessageHandler handler)
+            {
+                if (handler == null) throw new ArgumentNullException(nameof(handler));
+                var channel = BuildSubChannelId(subChannelId);
+                return _root.SubscribeChannel(_modId, channel, (ctx, data) =>
+                {
+                    var rawCtx = new LowLevelRawMessageContext(_modId, subChannelId, ctx.SenderPeerId, ctx.IsFromHost, ctx.Delivery);
+                    byte[] safe = data ?? new byte[0];
+                    handler(rawCtx, new ArraySegment<byte>(safe, 0, safe.Length));
+                });
+            }
+
+            public bool UnregisterHandler(ushort subChannelId) =>
+                _root.UnsubscribeChannel(_modId, BuildSubChannelId(subChannelId));
+
+            public void SendToHost(ushort subChannelId, ArraySegment<byte> payload, NetworkDelivery delivery) =>
+                _root.SendOnChannel(_modId, BuildSubChannelId(subChannelId), payload, delivery, targetPeerId: null, toHostOnly: true);
+
+            public void SendToPeer(int peerId, ushort subChannelId, ArraySegment<byte> payload, NetworkDelivery delivery) =>
+                _root.SendOnChannel(_modId, BuildSubChannelId(subChannelId), payload, delivery, targetPeerId: peerId, toHostOnly: false);
+
+            public void Broadcast(ushort subChannelId, ArraySegment<byte> payload, NetworkDelivery delivery) =>
+                _root.SendOnChannel(_modId, BuildSubChannelId(subChannelId), payload, delivery, targetPeerId: null, toHostOnly: false);
+
+            private ResourceId BuildSubChannelId(ushort subChannelId) =>
+                new ResourceId(_modId, "ll_raw/" + subChannelId);
         }
     }
 }

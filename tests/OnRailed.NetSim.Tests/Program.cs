@@ -9,9 +9,12 @@ using OnRailed.Api;
 using OnRailed.Api.Config;
 using OnRailed.Api.Content;
 using OnRailed.Api.Events;
+using OnRailed.Api.LowLevel;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
+using OnRailed.Examples.HybridTrain;
 using OnRailed.GameBridge.Entities;
+using OnRailed.GameBridge.LowLevel;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 using OnRailed.Runtime.Config;
@@ -37,6 +40,9 @@ namespace OnRailed.NetSim.Tests
             Run("Reflection.Emit OnRailed.DynamicEntities + live UnrailedPC j.jc 1-to-1 bidirectional dictionary injection", TestDynamicEntityEmissionAndLiveEntityCreator);
             Run("Event 181/182 vanilla wagon extension sync, spoof drop & disconnect clear", TestEvent181And182WagonExtensionSync);
             Run("Live DynamicEntityTypeGenerator M5 behavior, CollectSynced (17+2<=32) & LP<T> slots", TestLiveDynamicEntityBehaviorAndSyncedSlotCollection);
+            Run("M5.5 LowLevelNetworkService routing, unverified drop & payload cap", TestLowLevelRawNetworkRouting);
+            Run("M5.5 LowLevelSymbolService custom anchor resolution & cache round-trip on live UnrailedPC", TestLowLevelCustomAnchorOnLiveBinary);
+            Run("M5.5 LowLevelPatchManager scoping, conflict audit & fail-closed isolation guard", TestLowLevelPatchManagerGuard);
 
             Console.WriteLine();
             Console.WriteLine("NetSim Results: " + _passed + " passed, " + _failed + " failed.");
@@ -771,6 +777,249 @@ namespace OnRailed.NetSim.Tests
                 IsConnected = false;
                 _room.RemovePeer(LocalPeerId);
                 Session.Multiplayer.OnDisconnected();
+            }
+        }
+
+        private static void TestLowLevelRawNetworkRouting()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_netsim_llnet_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession hostSession = null;
+            RuntimeSession clientSession = null;
+            try
+            {
+                hostSession = CreateSimulatedSession(Path.Combine(tempDir, "host"), null);
+                clientSession = CreateSimulatedSession(Path.Combine(tempDir, "client"), null);
+
+                var room = new SimulatedPhotonRoom();
+                room.AddPeer(1, true, hostSession);
+                room.AddPeer(2, false, clientSession);
+
+                ILowLevelNetworkService hostRaw = hostSession.Multiplayer.CreateScopedLowLevelNetworkService("industrial_rails");
+                ILowLevelNetworkService clientRaw = clientSession.Multiplayer.CreateScopedLowLevelNetworkService("industrial_rails");
+
+                byte[] receivedRel = null;
+                byte[] receivedUnrel = null;
+                ushort relSub = 0;
+                bool relFromHost = false;
+
+                clientRaw.RegisterHandler(7, (ctx, seg) =>
+                {
+                    relSub = ctx.SubChannelId;
+                    relFromHost = ctx.IsFromHost;
+                    receivedRel = new byte[seg.Count];
+                    Buffer.BlockCopy(seg.Array, seg.Offset, receivedRel, 0, seg.Count);
+                });
+                hostRaw.RegisterHandler(9, (ctx, seg) =>
+                {
+                    receivedUnrel = new byte[seg.Count];
+                    Buffer.BlockCopy(seg.Array, seg.Offset, receivedUnrel, 0, seg.Count);
+                });
+
+                // Unverified client -> host packet must be dropped
+                hostSession.Multiplayer.EnqueueIncomingPhotonEvent(
+                    99,
+                    OnRailedEventCodes.ChannelUnreliable,
+                    OnRailedWireProtocol.EncodeChannelMessage(OnRailedEventCodes.ChannelUnreliable, new ResourceId("industrial_rails", "ll_raw/9"), new byte[] { 1, 2, 3 }),
+                    OnRailedWireProtocol.EncodeChannelMessage(OnRailedEventCodes.ChannelUnreliable, new ResourceId("industrial_rails", "ll_raw/9"), new byte[] { 1, 2, 3 }).Length);
+                hostSession.Multiplayer.PumpPendingEvents();
+                Assert(receivedUnrel == null, "Unverified peer packet must be dropped.");
+
+                // Handshake & Event 181 sync
+                hostSession.Multiplayer.OnPeerJoined(2);
+                room.PumpAll();
+                Assert(clientSession.Multiplayer.IsClientSyncCompleted, "Client handshake must complete.");
+
+                // Sliced ArraySegment reliable send host -> client
+                byte[] bigBuf = { 0xAA, 0x11, 0x22, 0x33, 0xBB };
+                hostRaw.Broadcast(7, new ArraySegment<byte>(bigBuf, 1, 3), NetworkDelivery.Reliable);
+                room.PumpAll();
+                Assert(relSub == 7 && relFromHost && receivedRel != null && receivedRel.Length == 3 &&
+                       receivedRel[0] == 0x11 && receivedRel[1] == 0x22 && receivedRel[2] == 0x33,
+                    "Reliable ArraySegment delivery mismatch.");
+
+                // Unreliable send client -> host
+                clientRaw.SendToHost(9, new ArraySegment<byte>(new byte[] { 0x7F, 0x80 }), NetworkDelivery.Unreliable);
+                room.PumpAll();
+                Assert(receivedUnrel != null && receivedUnrel.Length == 2 && receivedUnrel[0] == 0x7F && receivedUnrel[1] == 0x80,
+                    "Unreliable SendToHost mismatch.");
+
+                // Payload cap enforcement
+                bool threwCap = false;
+                try
+                {
+                    hostRaw.Broadcast(7, new ArraySegment<byte>(new byte[hostRaw.MaxPayloadBytes + 1]), NetworkDelivery.Reliable);
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                    threwCap = true;
+                }
+                Assert(threwCap, "Oversized raw payload must throw ArgumentOutOfRangeException.");
+            }
+            finally
+            {
+                hostSession?.LogManager.FlushAndClose();
+                clientSession?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestLowLevelCustomAnchorOnLiveBinary()
+        {
+            string exePath = Path.Combine(GameDir, "UnrailedGame.exe");
+            if (!File.Exists(exePath))
+            {
+                Console.WriteLine("  (Skipped live custom anchor test: UnrailedGame.exe not present)");
+                return;
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_llsym_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession session = null;
+            try
+            {
+                byte[] pcBytes = UnrailedPackerDecryptor.ExtractUnrailedPcBytes(exePath);
+                Assembly unrailedPc = Assembly.Load(pcBytes);
+                ResolveEventHandler resolver = (s, e) => new AssemblyName(e.Name).Name == "UnrailedPC" ? unrailedPc : null;
+                AppDomain.CurrentDomain.AssemblyResolve += resolver;
+                try
+                {
+                    session = CreateSimulatedSession(tempDir, null);
+                    SymbolBindingManager coreSymbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
+                    var llSymbols = new LowLevelSymbolService(session, coreSymbols, unrailedPc, pcBytes, logger: null);
+                    ILowLevelSymbolResolver modResolver = llSymbols.CreateScopedResolver("hybrid_train");
+
+                    modResolver.RegisterAnchor(new InitialTrainTailPatch.InitialTrainSymbolAnchor());
+
+                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeyAppendCarriage, out MethodBase appendM) &&
+                           appendM.DeclaringType.FullName == "m.mF" && appendM.Name == "a",
+                        "Expected m.mF::a(P.PL), got " + (appendM != null ? appendM.DeclaringType.FullName + "::" + appendM.Name : "<null>"));
+                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupEndless, out MethodBase endlessM) &&
+                           endlessM.DeclaringType.FullName == "m.mF" && endlessM.Name == "aO",
+                        "Expected m.mF::aO(), got " + (endlessM != null ? endlessM.DeclaringType.FullName + "::" + endlessM.Name : "<null>"));
+                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupStandardA, out MethodBase stdA) &&
+                           stdA.DeclaringType.FullName == "m.mF" && stdA.Name == "ao",
+                        "Expected m.mF::ao(), got " + (stdA != null ? stdA.DeclaringType.FullName + "::" + stdA.Name : "<null>"));
+                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupStandardB, out MethodBase stdB) &&
+                           stdB.DeclaringType.FullName == "m.mF" && stdB.Name == "aP",
+                        "Expected m.mF::aP(), got " + (stdB != null ? stdB.DeclaringType.FullName + "::" + stdB.Name : "<null>"));
+                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupPresetList, out MethodBase presetM) &&
+                           presetM.DeclaringType.FullName == "m.mF" && presetM.Name == "A",
+                        "Expected m.mF::A(IEnumerable<H.HH>), got " + (presetM != null ? presetM.DeclaringType.FullName + "::" + presetM.Name : "<null>"));
+                    Assert(modResolver.TryResolveField(InitialTrainTailPatch.KeySavedCarriagesField, out FieldInfo savedF) &&
+                           savedF.DeclaringType.FullName == "m.mF" && savedF.Name == "CHu",
+                        "Expected m.mF.CHu, got " + (savedF != null ? savedF.DeclaringType.FullName + "." + savedF.Name : "<null>"));
+                    Assert(modResolver.TryResolveType(InitialTrainTailPatch.KeyTutorialGameMode, out Type tutT) &&
+                           tutT.FullName == "n.nO",
+                        "Expected n.nO, got " + (tutT != null ? tutT.FullName : "<null>"));
+
+                    string cacheFile = Path.Combine(tempDir, "onrailed", "bindings", session.GameBuildId + ".mod.hybrid_train.json");
+                    Assert(File.Exists(cacheFile), "Mod anchor cache file must be written: " + cacheFile);
+
+                    // Reload from cache without raw bytes
+                    var llSymbolsCached = new LowLevelSymbolService(session, coreSymbols, unrailedPc, rawUnrailedPcBytes: null, logger: null);
+                    ILowLevelSymbolResolver cachedResolver = llSymbolsCached.CreateScopedResolver("hybrid_train");
+                    cachedResolver.RegisterAnchor(new InitialTrainTailPatch.InitialTrainSymbolAnchor());
+                    Assert(cachedResolver.TryResolveMethod(InitialTrainTailPatch.KeyAppendCarriage, out MethodBase cachedAppend) && cachedAppend.Name == "a",
+                        "Cached custom anchor reload failed.");
+                }
+                finally
+                {
+                    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                }
+            }
+            finally
+            {
+                session?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static class SamplePatchTarget
+        {
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+            public static int Compute(int x) { return x + 1; }
+        }
+
+        private static void SamplePostfixDouble(ref int __result) { __result *= 2; }
+        private static void SamplePrefixAddTen(ref int __0) { __0 += 10; }
+
+        private static void TestLowLevelPatchManagerGuard()
+        {
+            string exePath = Path.Combine(GameDir, "UnrailedGame.exe");
+            if (!File.Exists(exePath))
+            {
+                Console.WriteLine("  (Skipped live patch manager guard test: UnrailedGame.exe not present)");
+                return;
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_llpatch_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession session = null;
+            try
+            {
+                byte[] pcBytes = UnrailedPackerDecryptor.ExtractUnrailedPcBytes(exePath);
+                Assembly unrailedPc = Assembly.Load(pcBytes);
+                ResolveEventHandler resolver = (s, e) => new AssemblyName(e.Name).Name == "UnrailedPC" ? unrailedPc : null;
+                AppDomain.CurrentDomain.AssemblyResolve += resolver;
+                try
+                {
+                    session = CreateSimulatedSession(tempDir, null);
+                    SymbolBindingManager coreSymbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
+                    var mgr = new LowLevelPatchManager(coreSymbols, logger: null);
+                    ILowLevelPatchService svcA = mgr.CreateScopedService("mod_a");
+                    ILowLevelPatchService svcB = mgr.CreateScopedService("mod_b");
+
+                    var dummyPostfix = typeof(Program).GetMethod(nameof(SamplePostfixDouble), BindingFlags.Static | BindingFlags.NonPublic);
+                    var dummyPrefix = typeof(Program).GetMethod(nameof(SamplePrefixAddTen), BindingFlags.Static | BindingFlags.NonPublic);
+
+                    // Protected isolation targets must throw UnauthorizedAccessException (fail-closed)
+                    MethodInfo crashDumper = coreSymbols.ResolveMethod(SymbolKeys.Methods.CrashLaunchDumper);
+                    MethodInfo joinCreate = coreSymbols.ResolveMethod(SymbolKeys.Methods.PhotonJoinOrCreateRoom);
+                    MethodInfo onEvent = coreSymbols.ResolveMethod(SymbolKeys.Methods.PhotonOnEventCallback);
+                    MethodInfo saveWrite = coreSymbols.ResolveMethod(SymbolKeys.Methods.SaveWriteEncrypted);
+                    MethodInfo beginOpen = typeof(Microsoft.Xna.Framework.Storage.StorageDevice).GetMethod(
+                        "BeginOpenContainer",
+                        BindingFlags.Public | BindingFlags.Instance,
+                        null,
+                        new[] { typeof(string), typeof(AsyncCallback), typeof(object) },
+                        null);
+                    MethodInfo onRailedApiMethod = typeof(ResourceId).GetMethod("TryParse", new[] { typeof(string), typeof(ResourceId).MakeByRefType() });
+
+                    foreach (MethodBase protectedTarget in new MethodBase[] { crashDumper, joinCreate, onEvent, saveWrite, beginOpen, onRailedApiMethod })
+                    {
+                        bool denied = false;
+                        try
+                        {
+                            svcA.Patch(protectedTarget, new LowLevelPatchSpec.Builder().WithPostfix(dummyPostfix).Build());
+                        }
+                        catch (UnauthorizedAccessException)
+                        {
+                            denied = true;
+                        }
+                        Assert(denied, "Protected target must be denied: " + protectedTarget);
+                    }
+
+                    // Normal target patching + multi-mod chaining + Unpatch + UnpatchAll
+                    MethodInfo target = typeof(SamplePatchTarget).GetMethod(nameof(SamplePatchTarget.Compute), BindingFlags.Public | BindingFlags.Static);
+                    LowLevelPatchHandle hA = svcA.Patch(target, new LowLevelPatchSpec.Builder().WithPostfix(dummyPostfix).Build());
+                    Assert(SamplePatchTarget.Compute(4) == 10, "Expected (4+1)*2=10 after mod_a postfix.");
+
+                    LowLevelPatchHandle hB = svcB.Patch(target, new LowLevelPatchSpec.Builder().WithPrefix(dummyPrefix).Build());
+                    Assert(SamplePatchTarget.Compute(4) == 30, "Expected ((4+10)+1)*2=30 after mod_b prefix + mod_a postfix.");
+                    Assert(mgr.FormatActivePatchesReport().Count == 2, "Expected 2 active scoped patches reported.");
+
+                    Assert(svcA.Unpatch(hA), "mod_a Unpatch must succeed.");
+                    Assert(SamplePatchTarget.Compute(4) == 15, "Expected (4+10)+1=15 after mod_a unpatch.");
+                    Assert(svcB.UnpatchAll() == 1 && !svcB.Unpatch(hB), "mod_b UnpatchAll must clear remaining patch.");
+                    Assert(SamplePatchTarget.Compute(4) == 5, "Expected restored 4+1=5.");
+                }
+                finally
+                {
+                    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                }
+            }
+            finally
+            {
+                session?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
     }
