@@ -15,6 +15,7 @@ using OnRailed.Api.Registries;
 using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.LowLevel;
 using OnRailed.GameBridge.Modifiers;
+using OnRailed.GameBridge.Network;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 using OnRailed.Runtime.Config;
@@ -45,6 +46,7 @@ namespace OnRailed.NetSim.Tests
             Run("M5.5 LowLevelPatchManager scoping, conflict audit & fail-closed isolation guard", TestLowLevelPatchManagerGuard);
             Run("Photon room-polling handshake & Lobby config sync without native 255/254 callbacks", TestPhotonRoomPollingHandshakeWithout255Callback);
             Run("Live UnrailedPC m.mF::a(Io) null-SimContext transpiler & ar() null-carriage guard", TestTrainNullSimContextRepositionGuardOnLiveBinary);
+            Run("Dev 1-PC LocalLoopbackPhotonBridge live a.aP/k.kq hooks & a.an/a.aO struct integrity", TestLocalLoopbackPhotonBridgeOnLiveBinary);
 
             Console.WriteLine();
             Console.WriteLine("NetSim Results: " + _passed + " passed, " + _failed + " failed.");
@@ -1125,6 +1127,78 @@ namespace OnRailed.NetSim.Tests
             }
             finally
             {
+                session?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestLocalLoopbackPhotonBridgeOnLiveBinary()
+        {
+            string exePath = Path.Combine(GameDir, "UnrailedGame.exe");
+            if (!File.Exists(exePath))
+            {
+                Console.WriteLine("  (Skipped live loopback test: UnrailedGame.exe not present)");
+                return;
+            }
+
+            string prevRole = Environment.GetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvModeVar);
+            string prevPort = Environment.GetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvPortVar);
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_loopback_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession session = null;
+            var harmony = new Harmony("onrailed.test.loopback." + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Environment.SetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvModeVar, "host");
+                Environment.SetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvPortVar, "29499");
+
+                byte[] pcBytes = UnrailedPackerDecryptor.ExtractUnrailedPcBytes(exePath);
+                Assembly unrailedPc = Assembly.Load(pcBytes);
+                ResolveEventHandler resolver = (s, e) => new AssemblyName(e.Name).Name == "UnrailedPC" ? unrailedPc : null;
+                AppDomain.CurrentDomain.AssemblyResolve += resolver;
+                try
+                {
+                    session = CreateSimulatedSession(tempDir, null);
+                    SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
+
+                    int patched = LocalLoopbackPhotonBridge.Install(harmony, symbols, logger: null);
+                    Assert(patched >= 22, "Expected >= 22 LocalLoopbackPhotonBridge patches on a.aP & k.kq, got " + patched);
+
+                    // Exercise a.aP singleton through patched methods: create room, inspect a.aO and a.an, then leave
+                    Type apType = symbols.ResolveType(SymbolKeys.Types.PhotonBridge);
+                    object apSingleton = apType.GetField("Ew", BindingFlags.Static | BindingFlags.Public).GetValue(null);
+                    MethodInfo joinCreate = symbols.ResolveMethod(SymbolKeys.Methods.PhotonJoinOrCreateRoom);
+                    MethodInfo getLocalId = apType.GetMethod("F", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                    MethodInfo getRoom = apType.GetMethod("g", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                    MethodInfo getPlayers = apType.GetMethod("G", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                    MethodInfo leaveRoom = apType.GetMethod("e", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+
+                    bool created = (bool)joinCreate.Invoke(apSingleton, new object[] { "_onrailed_roomTEST", true, 4, 14, 0, 0 });
+                    Assert(created, "Loopback Host opJoinOrCreateRoom must succeed.");
+                    Assert((int)getLocalId.Invoke(apSingleton, null) == 1, "Loopback Host peerId must be 1.");
+
+                    object roomStruct = getRoom.Invoke(apSingleton, null);
+                    Type aoType = symbols.ResolveType(SymbolKeys.Types.PhotonRoomInfo);
+                    string roomName = (string)aoType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null).Invoke(roomStruct, null);
+                    int masterId = (int)aoType.GetField("EQ", BindingFlags.Instance | BindingFlags.Public).GetValue(roomStruct);
+                    Assert(roomName == "_onrailed_roomTEST", "Room name mismatch: " + roomName);
+                    Assert(masterId == 1, "Room MasterPeerId (EQ) must be 1 (not clobbered by Ep off-by-one), got " + masterId);
+
+                    var peers = getPlayers.Invoke(apSingleton, null) as System.Collections.ICollection;
+                    Assert(peers != null && peers.Count == 1, "Expected 1 peer (Host) in loopback room.");
+
+                    Assert((bool)leaveRoom.Invoke(apSingleton, null), "Loopback opLeaveRoom must succeed.");
+                    Assert((int)getLocalId.Invoke(apSingleton, null) == -1, "LocalPeerId must revert to -1 after leave.");
+                }
+                finally
+                {
+                    harmony.UnpatchSelf();
+                    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvModeVar, prevRole);
+                Environment.SetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvPortVar, prevPort);
                 session?.LogManager.FlushAndClose();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }

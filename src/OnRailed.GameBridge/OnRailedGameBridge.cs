@@ -166,6 +166,12 @@ namespace OnRailed.GameBridge
                     throw new InvalidOperationException("Essential GamePhotonTransportBridge (EventCodes 180..183) failed to install.");
                 }
 
+                // Opt-in developer 1-PC localhost TCP loopback transport (only active when ONRAILED_LOOPBACK is set)
+                if (LocalLoopbackPhotonBridge.IsEnabled)
+                {
+                    photonSyncCount += LocalLoopbackPhotonBridge.Install(_harmony, _symbols, _logger);
+                }
+
                 int sidecarCount = SaveSidecarHooks.Install(_harmony, _session, _symbols, _logger, out bool sidecarOk);
                 if (!sidecarOk)
                 {

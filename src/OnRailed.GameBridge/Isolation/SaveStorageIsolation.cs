@@ -10,15 +10,25 @@ namespace OnRailed.GameBridge.Isolation
 {
     internal static class SaveStorageIsolation
     {
-        private static readonly string ModdedContainerName = Path.Combine("GameState", "Modded");
+        private static readonly string ModdedContainerName = ResolveModdedContainerName();
         private static IModLogger _logger;
         private static bool _loggedOnce;
+
+        private static string ResolveModdedContainerName()
+        {
+            string role = OnRailed.GameBridge.Network.LocalLoopbackPhotonBridge.GetSanitizedRole();
+            if (!string.IsNullOrEmpty(role) && !string.Equals(role, "host", StringComparison.OrdinalIgnoreCase))
+            {
+                return Path.Combine("GameState", "Modded_Loopback_" + role);
+            }
+            return Path.Combine("GameState", "Modded");
+        }
 
         internal static string ResolveActiveAllPlayersDirectory(RuntimeSession session)
         {
             string storageRoot = ResolveStorageRoot();
             return session != null && session.ShouldIsolateSaves
-                ? Path.Combine(storageRoot, "GameState", "Modded", "AllPlayers")
+                ? Path.Combine(storageRoot, ModdedContainerName, "AllPlayers")
                 : Path.Combine(storageRoot, "GameState", "AllPlayers");
         }
 
@@ -59,7 +69,7 @@ namespace OnRailed.GameBridge.Isolation
                 _loggedOnce = true;
                 _logger?.Info(
                     "SaveIsolation: Redirected FNA StorageContainer 'GameState' -> " +
-                    "'%LOCALAPPDATA%\\Daedalic Entertainment GmbH\\Unrailed\\GameState\\Modded\\AllPlayers'.");
+                    "'%LOCALAPPDATA%\\Daedalic Entertainment GmbH\\Unrailed\\" + ModdedContainerName + "\\AllPlayers'.");
             }
         }
 

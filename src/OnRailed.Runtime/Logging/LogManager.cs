@@ -29,6 +29,32 @@ namespace OnRailed.Runtime.Logging
             OpenWriterLocked();
         }
 
+        private static string ResolveLatestLogFileName()
+        {
+            try
+            {
+                string raw = Environment.GetEnvironmentVariable("ONRAILED_LOOPBACK");
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    var sb = new StringBuilder(raw.Length);
+                    for (int i = 0; i < raw.Length; i++)
+                    {
+                        char c = raw[i];
+                        if (char.IsLetterOrDigit(c) || c == '_' || c == '-')
+                        {
+                            sb.Append(char.ToLowerInvariant(c));
+                        }
+                    }
+                    if (sb.Length > 0)
+                    {
+                        return "latest-loopback-" + sb.ToString() + ".log";
+                    }
+                }
+            }
+            catch { }
+            return "latest.log";
+        }
+
         public static LogManager Initialize(
             string gameRoot,
             LogLevel minLevel,
@@ -38,7 +64,8 @@ namespace OnRailed.Runtime.Logging
             string logsDir = Path.Combine(gameRoot, "onrailed", "logs");
             Directory.CreateDirectory(logsDir);
 
-            string latestPath = Path.Combine(logsDir, "latest.log");
+            string logFileName = ResolveLatestLogFileName();
+            string latestPath = Path.Combine(logsDir, logFileName);
             RotateExistingLog(logsDir, latestPath, maxArchivedLogs);
 
             var manager = new LogManager(logsDir, latestPath, minLevel);
