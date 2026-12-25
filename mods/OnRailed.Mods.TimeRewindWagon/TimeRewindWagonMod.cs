@@ -30,6 +30,7 @@ namespace OnRailed.Mods.TimeRewindWagon
         private IModLogger _logger;
         private IAudioService _audio;
         private IConfigEntry<bool> _cfgAddToStartingTrain;
+        private IConfigEntry<bool> _cfgStartAtMaxUpgrade;
         private IConfigEntry<bool> _cfgPauseDuringSolving;
         private IConfigEntry<float> _cfgRewindHistorySeconds;
         private IConfigEntry<float> _cfgArmedWindowSeconds;
@@ -39,6 +40,9 @@ namespace OnRailed.Mods.TimeRewindWagon
         private IConfigEntry<float> _cfgSeVolume;
         private string _modRootDirectory;
         private TimeRewindController _controller;
+
+        private static Func<bool> _startAtMaxUpgradeGetter;
+        internal static bool IsStartAtMaxUpgradeEnabled() => _startAtMaxUpgradeGetter != null && _startAtMaxUpgradeGetter();
 
         private static ResourceId[] BuildCubeTurnSeIds()
         {
@@ -73,6 +77,13 @@ namespace OnRailed.Mods.TimeRewindWagon
                 false,
                 "Append the Time Rewind Wagon to the starting train tail (off by default for normal shop progression).",
                 SyncPolicy.HostEnforced);
+            _cfgStartAtMaxUpgrade = context.Config.Bind(
+                "Gameplay",
+                "start_at_max_upgrade",
+                false,
+                "Spawn the Time Rewind Wagon at maximum upgrade level (Lv.3) from the start.",
+                SyncPolicy.HostEnforced);
+            _startAtMaxUpgradeGetter = () => _cfgStartAtMaxUpgrade != null && _cfgStartAtMaxUpgrade.Value;
             _cfgPauseDuringSolving = context.Config.Bind(
                 "Gameplay",
                 "pause_simulation_during_solving",
@@ -137,10 +148,12 @@ namespace OnRailed.Mods.TimeRewindWagon
 
             // 3. Register high-level StartingTrainModifier so the wagon is ready from the start when enabled in config
             context.Modifiers.RegisterStartingTrainModifier(
-                new TimeRewindStartingTrainModifier(() => _cfgAddToStartingTrain.Value),
+                new TimeRewindStartingTrainModifier(
+                    () => _cfgAddToStartingTrain.Value,
+                    () => _cfgStartAtMaxUpgrade.Value),
                 EventPriority.Normal);
 
-            _logger.Info("TimeRewindWagon initialized (addToStartingTrain=" + _cfgAddToStartingTrain.Value + ").");
+            _logger.Info("TimeRewindWagon initialized (addToStartingTrain=" + _cfgAddToStartingTrain.Value + ", startAtMaxUpgrade=" + _cfgStartAtMaxUpgrade.Value + ").");
         }
 
         public void OnPostInitialize(IModPostContext context)
@@ -177,10 +190,12 @@ namespace OnRailed.Mods.TimeRewindWagon
     internal sealed class TimeRewindStartingTrainModifier : StartingTrainModifier
     {
         private readonly Func<bool> _isEnabled;
+        private readonly Func<bool> _startAtMaxUpgrade;
 
-        public TimeRewindStartingTrainModifier(Func<bool> isEnabled)
+        public TimeRewindStartingTrainModifier(Func<bool> isEnabled, Func<bool> startAtMaxUpgrade)
         {
             _isEnabled = isEnabled;
+            _startAtMaxUpgrade = startAtMaxUpgrade;
         }
 
         public override void OnBuildStartingTrain(IStartingTrainContext context)
@@ -194,7 +209,8 @@ namespace OnRailed.Mods.TimeRewindWagon
                     return;
                 }
             }
-            context.AppendWagon(TimeRewindWagonMod.RubiksWagonId);
+            int initialLevel = (_startAtMaxUpgrade != null && _startAtMaxUpgrade()) ? 3 : 1;
+            context.AppendWagon(TimeRewindWagonMod.RubiksWagonId, initialLevel);
         }
     }
 
@@ -202,6 +218,10 @@ namespace OnRailed.Mods.TimeRewindWagon
     {
         public override void OnAttached(IWagonInstance self, ITrain train)
         {
+            if (TimeRewindWagonMod.IsStartAtMaxUpgradeEnabled() && self != null && self.Level < self.MaxLevel)
+            {
+                self.Level = self.MaxLevel;
+            }
             TimeRewindController.Instance?.RegisterWagon(self);
         }
 

@@ -1046,6 +1046,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             if (!_network.IsHostOrSingleplayer) return;
             if (_activeWagon == null || (wagonEntityId != 0 && wagonEntityId != _activeWagonEntityId)) return;
 
+            _logger?.Info("TimeRewind: Received client action " + kind + " from peer " + senderPeerId + " (wagonEid=" + wagonEntityId + ").");
             if (kind == ClientActionKind.RequestArm) TryArmFromDash();
             else if (kind == ClientActionKind.RequestActivate) TryActivateRewind();
         }

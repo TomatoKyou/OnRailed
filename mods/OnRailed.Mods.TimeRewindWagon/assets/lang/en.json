@@ -5,6 +5,8 @@
   "time_rewind_wagon:config.Audio.se_volume.desc": "Volume of the time rewind sound effects",
   "time_rewind_wagon:config.Gameplay.add_to_starting_train": "Add To Starting Train",
   "time_rewind_wagon:config.Gameplay.add_to_starting_train.desc": "Attach the Time Rewind Wagon to the starting train",
+  "time_rewind_wagon:config.Gameplay.start_at_max_upgrade": "Start At Max Upgrade",
+  "time_rewind_wagon:config.Gameplay.start_at_max_upgrade.desc": "Spawn the Time Rewind Wagon at maximum upgrade level (Lv.3) from the start",
   "time_rewind_wagon:config.Gameplay.pause_simulation_during_solving": "Pause During Cube Solve",
   "time_rewind_wagon:config.Gameplay.pause_simulation_during_solving.desc": "Pause train movement while the cube is solving",
   "time_rewind_wagon:config.Gameplay.rewind_history_seconds": "Rewind History (sec)",

@@ -5,6 +5,8 @@
   "time_rewind_wagon:config.Audio.se_volume.desc": "時間巻き戻しの効果音の大きさ",
   "time_rewind_wagon:config.Gameplay.add_to_starting_train": "開始列車に追加",
   "time_rewind_wagon:config.Gameplay.add_to_starting_train.desc": "開始時の列車に時間巻き戻しワゴンを追加します",
+  "time_rewind_wagon:config.Gameplay.start_at_max_upgrade": "最初から最大アップグレード",
+  "time_rewind_wagon:config.Gameplay.start_at_max_upgrade.desc": "時間巻き戻しワゴンを最初から最大レベル（Lv.3）で出現させます",
   "time_rewind_wagon:config.Gameplay.pause_simulation_during_solving": "回転中に進行を一時停止",
   "time_rewind_wagon:config.Gameplay.pause_simulation_during_solving.desc": "キューブ回転中に列車の進行を一時停止します",
   "time_rewind_wagon:config.Gameplay.rewind_history_seconds": "巻き戻し時間 (秒)",

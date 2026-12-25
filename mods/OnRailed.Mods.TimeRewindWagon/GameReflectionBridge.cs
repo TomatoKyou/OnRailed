@@ -878,7 +878,9 @@ namespace OnRailed.Mods.TimeRewindWagon
         {
             if (nativeTrain == null) return 0f;
             float trainLen = GetTrainLength(nativeTrain);
-            float floor = trainLen > 0f ? trainLen + 0.05f : 0f;
+            // At biome start (baseTrackIdx == 0), rear overhang (CHo < trainLen) is valid for 5+ starting wagons.
+            // Only enforce trainLen once old rails have actually been pruned off the back of CHp (baseTrackIdx > 0).
+            float floor = 0f;
             try
             {
                 if (_trainTrackQueueField != null && _trainTrackCountField != null && _trackQueueToListMethod != null)
