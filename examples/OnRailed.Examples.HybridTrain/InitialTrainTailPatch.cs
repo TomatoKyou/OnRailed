@@ -134,17 +134,33 @@ namespace OnRailed.Examples.HybridTrain
         private static void SetupEndlessPrefix(object __instance, out bool __state)
         {
             __state = false;
-            if (__instance == null || _savedCarriagesField == null) return;
+            if (__instance == null || _savedCarriagesField == null)
+            {
+                _logger?.Info("InitialTrainTailPatch: SetupEndlessPrefix skipped (instanceNull=" + (__instance == null) + ", savedFieldNull=" + (_savedCarriagesField == null) + ").");
+                return;
+            }
             try
             {
-                if (_savedCarriagesField.GetValue(__instance) is ICollection list)
+                object raw = _savedCarriagesField.GetValue(__instance);
+                if (raw == null)
+                {
+                    __state = true;
+                    _logger?.Info("InitialTrainTailPatch: SetupEndlessPrefix saw savedCarriages=null -> treating as fresh Endless run.");
+                }
+                else if (raw is ICollection list)
                 {
                     __state = list.Count == 0;
+                    _logger?.Info("InitialTrainTailPatch: SetupEndlessPrefix saw savedCarriages.Count=" + list.Count + " -> append=" + __state + ".");
+                }
+                else
+                {
+                    _logger?.Info("InitialTrainTailPatch: SetupEndlessPrefix saw unexpected savedCarriages type=" + raw.GetType().FullName + ".");
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 __state = false;
+                _logger?.Warn("InitialTrainTailPatch: SetupEndlessPrefix failed reading saved carriages: " + ex.Message);
             }
         }
 
@@ -152,19 +168,22 @@ namespace OnRailed.Examples.HybridTrain
         {
             if (__state)
             {
-                TryAppendOmniWagon(__instance);
+                TryAppendOmniWagon(__instance, "SetupEndless");
             }
         }
 
         private static void SetupStandardPostfix(object __instance)
         {
-            TryAppendOmniWagon(__instance);
+            TryAppendOmniWagon(__instance, "SetupStandard");
         }
 
-        private static void TryAppendOmniWagon(object train)
+        private static void TryAppendOmniWagon(object train, string trigger)
         {
             if (train == null || _symbols == null || _appendCarriage == null || _createWagonByType == null || _wagonTypeEnum == null)
             {
+                _logger?.Warn(
+                    "InitialTrainTailPatch[" + trigger + "]: Skipped due to missing dependency (train=" + (train != null) +
+                    ", append=" + (_appendCarriage != null) + ", create=" + (_createWagonByType != null) + ", enum=" + (_wagonTypeEnum != null) + ").");
                 return;
             }
 
@@ -173,6 +192,7 @@ namespace OnRailed.Examples.HybridTrain
                 // 1. Host authority only (fail-closed: clients receive replicated carriage from host)
                 if (!ReadBoolMember(_entityIsHostMember, train, defaultValue: false))
                 {
+                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (not host or DCq unreadable, memberFound=" + (_entityIsHostMember != null) + ").");
                     return;
                 }
 
@@ -180,27 +200,36 @@ namespace OnRailed.Examples.HybridTrain
                 object parentMode = ReadObjectMember(_spatialParentMember, train);
                 if (parentMode == null)
                 {
+                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (parentMode/DCW is null, memberFound=" + (_spatialParentMember != null) + ").");
                     return;
                 }
                 if (_tutorialModeType != null && _tutorialModeType.IsInstanceOfType(parentMode))
                 {
+                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (Tutorial mode).");
                     return;
                 }
-                if (!IsTrainRegisteredInActiveWorld(parentMode, train))
+                if (!IsTrainRegisteredInActiveWorld(parentMode, train, out string worldDiag))
                 {
+                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (not registered in active TrainSystem; parent=" + parentMode.GetType().FullName + ", " + worldDiag + ").");
                     return;
                 }
 
                 // 3. Resolve allocated virtual H.HH byte [32..191] for hybrid_train:omni_wagon
                 if (!_symbols.TryGetVirtualWagonByte(HybridTrainMod.OmniWagonId, out byte virtualByte))
                 {
-                    _logger?.Warn("InitialTrainTailPatch: No virtual wagon byte allocated for '" + HybridTrainMod.OmniWagonId + "'.");
+                    _logger?.Warn("InitialTrainTailPatch[" + trigger + "]: No virtual wagon byte allocated for '" + HybridTrainMod.OmniWagonId + "'.");
                     return;
                 }
 
                 // 4. Prevent duplicate append on the same train (fail-closed if carriages cannot be inspected)
-                if (!TryCheckTrainContainsWagonByte(train, virtualByte, out bool alreadyPresent) || alreadyPresent)
+                if (!TryCheckTrainContainsWagonByte(train, virtualByte, out bool alreadyPresent))
                 {
+                    _logger?.Warn("InitialTrainTailPatch[" + trigger + "]: Skipped (failed inspecting train carriages).");
+                    return;
+                }
+                if (alreadyPresent)
+                {
+                    _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Skipped (omni_wagon already present on train).");
                     return;
                 }
 
@@ -208,26 +237,40 @@ namespace OnRailed.Examples.HybridTrain
                 object wagon = _createWagonByType.Invoke(null, new object[] { enumVal });
                 if (wagon == null)
                 {
-                    _logger?.Warn("InitialTrainTailPatch: WagonBase.CreateByType returned null for virtual byte " + virtualByte + ".");
+                    _logger?.Warn("InitialTrainTailPatch[" + trigger + "]: WagonBase.CreateByType returned null for virtual byte " + virtualByte + ".");
                     return;
                 }
 
                 _appendCarriage.Invoke(train, new object[] { wagon });
-                _logger?.Info("InitialTrainTailPatch: Appended '" + HybridTrainMod.OmniWagonId + "' (byte=" + virtualByte + ") to tail of initial train.");
+                _logger?.Info("InitialTrainTailPatch[" + trigger + "]: Appended '" + HybridTrainMod.OmniWagonId + "' (byte=" + virtualByte + ") to tail of initial train.");
             }
             catch (Exception ex)
             {
-                _logger?.Error("InitialTrainTailPatch: Failed appending omni_wagon to initial train.", ex);
+                _logger?.Error("InitialTrainTailPatch[" + trigger + "]: Failed appending omni_wagon to initial train.", ex);
             }
         }
 
-        private static bool IsTrainRegisteredInActiveWorld(object parentMode, object train)
+        private static bool IsTrainRegisteredInActiveWorld(object parentMode, object train, out string diagnostic)
         {
             if (_trainSystemType == null || _trainSystemTrainsField == null)
             {
+                diagnostic = "trainSystemSymbolsMissing";
                 return false;
             }
 
+            if (_trainSystemType.IsInstanceOfType(parentMode))
+            {
+                if (ContainsTrainInSystem(parentMode, train, out int directCount))
+                {
+                    diagnostic = "matchedDirectTrainSystem(count=" + directCount + ")";
+                    return true;
+                }
+                diagnostic = "directTrainSystemMissingTrain(count=" + directCount + ")";
+                return false;
+            }
+
+            int systemsFound = 0;
+            int lastCount = -1;
             Type cur = parentMode.GetType();
             while (cur != null && cur != typeof(object))
             {
@@ -237,16 +280,32 @@ namespace OnRailed.Examples.HybridTrain
                     {
                         object world = f.GetValue(parentMode);
                         if (world == null) continue;
-                        if (_trainSystemTrainsField.GetValue(world) is IList trains)
+                        systemsFound++;
+                        if (ContainsTrainInSystem(world, train, out lastCount))
                         {
-                            for (int i = 0; i < trains.Count; i++)
-                            {
-                                if (ReferenceEquals(trains[i], train)) return true;
-                            }
+                            diagnostic = "matchedFieldTrainSystem(count=" + lastCount + ")";
+                            return true;
                         }
                     }
                 }
                 cur = cur.BaseType;
+            }
+
+            diagnostic = "systemsFound=" + systemsFound + ", lastCount=" + lastCount;
+            return false;
+        }
+
+        private static bool ContainsTrainInSystem(object trainSystem, object train, out int count)
+        {
+            count = -1;
+            if (trainSystem == null || _trainSystemTrainsField == null) return false;
+            if (_trainSystemTrainsField.GetValue(trainSystem) is IList trains)
+            {
+                count = trains.Count;
+                for (int i = 0; i < trains.Count; i++)
+                {
+                    if (ReferenceEquals(trains[i], train)) return true;
+                }
             }
             return false;
         }
