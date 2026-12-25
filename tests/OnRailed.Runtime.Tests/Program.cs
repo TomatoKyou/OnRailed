@@ -5,6 +5,7 @@ using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OnRailed.Api;
+using OnRailed.Api.Audio;
 using OnRailed.Api.Config;
 using OnRailed.Api.Content;
 using OnRailed.Api.Events;
@@ -13,6 +14,7 @@ using OnRailed.Api.Modifiers;
 using OnRailed.Api.Registries;
 using OnRailed.Api.Services;
 using OnRailed.Runtime.Assets;
+using OnRailed.Runtime.Audio;
 using OnRailed.Runtime.Config;
 using OnRailed.Runtime.Events;
 using OnRailed.Runtime.Hashing;
@@ -79,6 +81,9 @@ namespace OnRailed.Runtime.Tests
             Run("M5.5 ModManifest usesLowLevelApi opt-in & CrashReport blame isolation", TestLowLevelManifestAndCrashReport);
             Run("M5.5 LowLevelSaveDataStore JSON/binary round-trip, participants & reset", TestLowLevelSaveDataStore);
             Run("M5.5 LowLevelInteropStore delegates, namespace guard, rollback & duck-typed proxy", TestLowLevelInteropStore);
+            Run("High-level IAudioService bus pause, mute, ducking, StopAll & rollback", TestHighLevelAudioBusControls);
+            Run("Per-save mod config overrides, sidecar persistence & host-follow-all sync", TestPerSaveModConfigsAndHostFollowAll);
+            Run("Redesigned ModConfigUiGenerator headers, decimal format, help footer & lobby read-only", TestModConfigUiRedesignedAndReadOnly);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -1014,31 +1019,33 @@ namespace OnRailed.Runtime.Tests
             }
         }
 
-        private static byte[] BuildMinimalVoxTwoAdjacentVoxels()
+        private static byte[] BuildMinimalVoxWithSizeAndVoxels(int sx, int sy, int sz, params byte[][] voxels)
         {
             using (var ms = new MemoryStream())
             using (var bw = new BinaryWriter(ms, System.Text.Encoding.ASCII))
             {
-                // Build child chunks first into memory
                 byte[] children;
                 using (var cm = new MemoryStream())
                 using (var cbw = new BinaryWriter(cm, System.Text.Encoding.ASCII))
                 {
-                    // SIZE chunk (2x1x1)
                     cbw.Write(System.Text.Encoding.ASCII.GetBytes("SIZE"));
                     cbw.Write(12);
                     cbw.Write(0);
-                    cbw.Write(2);
-                    cbw.Write(1);
-                    cbw.Write(1);
+                    cbw.Write(sx);
+                    cbw.Write(sy);
+                    cbw.Write(sz);
 
-                    // XYZI chunk (2 adjacent voxels at (0,0,0) color 1 and (1,0,0) color 2)
                     cbw.Write(System.Text.Encoding.ASCII.GetBytes("XYZI"));
-                    cbw.Write(4 + 2 * 4);
+                    cbw.Write(4 + voxels.Length * 4);
                     cbw.Write(0);
-                    cbw.Write(2);
-                    cbw.Write((byte)0); cbw.Write((byte)0); cbw.Write((byte)0); cbw.Write((byte)1);
-                    cbw.Write((byte)1); cbw.Write((byte)0); cbw.Write((byte)0); cbw.Write((byte)2);
+                    cbw.Write(voxels.Length);
+                    for (int i = 0; i < voxels.Length; i++)
+                    {
+                        cbw.Write(voxels[i][0]);
+                        cbw.Write(voxels[i][1]);
+                        cbw.Write(voxels[i][2]);
+                        cbw.Write(voxels[i][3]);
+                    }
 
                     // RGBA chunk (256 entries; entry 0 -> colorIndex 1 = red, entry 1 -> colorIndex 2 = green)
                     cbw.Write(System.Text.Encoding.ASCII.GetBytes("RGBA"));
@@ -1063,6 +1070,13 @@ namespace OnRailed.Runtime.Tests
             }
         }
 
+        private static byte[] BuildMinimalVoxTwoAdjacentVoxels()
+        {
+            return BuildMinimalVoxWithSizeAndVoxels(2, 1, 1,
+                new byte[] { 0, 0, 0, 1 },
+                new byte[] { 1, 0, 0, 2 });
+        }
+
         private static void TestVoxAndObjParsers()
         {
             // 1. MagicaVoxel .vox: 2 adjacent voxels share 2 interior faces -> 12 - 2 = 10 exposed quads = 40 verts, 60 indices!
@@ -1073,6 +1087,55 @@ namespace OnRailed.Runtime.Tests
             Assert(frames[0].Indices.Count == 60, "Expected 60 culled indices (10 faces * 6), got " + frames[0].Indices.Count);
             Assert(frames[0].Vertices.Any(v => v.R == 255 && v.G == 10 && v.B == 20), "Custom RGBA palette color #1 not applied.");
             Assert(frames[0].Vertices.Any(v => v.R == 30 && v.G == 240 && v.B == 40), "Custom RGBA palette color #2 not applied.");
+
+            // 1b. Native Unrailed Z-up verification on asymmetric 2x1x3 grid (X centered [-1,1], Y centered [-0.5,0.5], Z up [0,3])
+            byte[] tallVoxBytes = BuildMinimalVoxWithSizeAndVoxels(2, 1, 3,
+                new byte[] { 0, 0, 0, 1 },
+                new byte[] { 1, 0, 2, 2 });
+            List<MeshFrameData> tallFrames = VoxModelParser.ParseBytes(tallVoxBytes, "tall_vox", scale: 1.0f);
+            Assert(tallFrames.Count == 1, "Expected 1 frame for tall VOX.");
+            MeshFrameData tall = tallFrames[0];
+            float minX = tall.Vertices.Min(v => v.X), maxX = tall.Vertices.Max(v => v.X);
+            float minY = tall.Vertices.Min(v => v.Y), maxY = tall.Vertices.Max(v => v.Y);
+            float minZ = tall.Vertices.Min(v => v.Z), maxZ = tall.Vertices.Max(v => v.Z);
+            Assert(Math.Abs(minX - (-1.0f)) < 1e-5f && Math.Abs(maxX - 1.0f) < 1e-5f,
+                "VOX X bounds must be centered [-1, 1], got [" + minX + ", " + maxX + "].");
+            Assert(Math.Abs(minY - (-0.5f)) < 1e-5f && Math.Abs(maxY - 0.5f) < 1e-5f,
+                "VOX Y bounds must be centered [-0.5, 0.5], got [" + minY + ", " + maxY + "].");
+            Assert(Math.Abs(minZ - 0.0f) < 1e-5f && Math.Abs(maxZ - 3.0f) < 1e-5f,
+                "VOX Z bounds must preserve native Z-up [0, 3], got [" + minZ + ", " + maxZ + "].");
+
+            // Verify all 6 outward normals & right-handed CCW winding (cross(b-a, c-a) . n > 0 on every triangle)
+            var seenNormals = new HashSet<string>();
+            for (int t = 0; t < tall.Indices.Count; t += 3)
+            {
+                MeshVertex a = tall.Vertices[tall.Indices[t]];
+                MeshVertex b = tall.Vertices[tall.Indices[t + 1]];
+                MeshVertex c = tall.Vertices[tall.Indices[t + 2]];
+                float ux = b.X - a.X, uy = b.Y - a.Y, uz = b.Z - a.Z;
+                float vx = c.X - a.X, vy = c.Y - a.Y, vz = c.Z - a.Z;
+                float cx = uy * vz - uz * vy;
+                float cy = uz * vx - ux * vz;
+                float cz = ux * vy - uy * vx;
+                float dot = cx * a.Nx + cy * a.Ny + cz * a.Nz;
+                Assert(dot > 0.5f,
+                    "Triangle #" + (t / 3) + " winding disagrees with outward normal (" + a.Nx + "," + a.Ny + "," + a.Nz + "), dot=" + dot);
+                seenNormals.Add(((int)Math.Round(a.Nx)) + "," + ((int)Math.Round(a.Ny)) + "," + ((int)Math.Round(a.Nz)));
+            }
+            Assert(seenNormals.Count == 6, "Expected all 6 axis-aligned face normals (±X, ±Y, ±Z), got " + seenNormals.Count);
+
+            // Verify flipWinding reverses triangle winding while preserving outward normals
+            MeshFrameData flipped = VoxModelParser.ParseBytes(tallVoxBytes, "tall_vox_flip", scale: 1.0f, flipWinding: true)[0];
+            for (int t = 0; t < flipped.Indices.Count; t += 3)
+            {
+                MeshVertex a = flipped.Vertices[flipped.Indices[t]];
+                MeshVertex b = flipped.Vertices[flipped.Indices[t + 1]];
+                MeshVertex c = flipped.Vertices[flipped.Indices[t + 2]];
+                float ux = b.X - a.X, uy = b.Y - a.Y, uz = b.Z - a.Z;
+                float vx = c.X - a.X, vy = c.Y - a.Y, vz = c.Z - a.Z;
+                float dot = (uy * vz - uz * vy) * a.Nx + (uz * vx - ux * vz) * a.Ny + (ux * vy - uy * vx) * a.Nz;
+                Assert(dot < -0.5f, "flipWinding=true should invert triangle winding.");
+            }
 
             // 2. Wavefront .obj + .mtl quad triangulation + negative indices + auto-normals
             string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_obj_" + Guid.NewGuid().ToString("N"));
@@ -1150,6 +1213,7 @@ namespace OnRailed.Runtime.Tests
             Directory.CreateDirectory(Path.Combine(modDir, "assets", "models"));
             Directory.CreateDirectory(Path.Combine(modDir, "assets", "textures"));
             Directory.CreateDirectory(Path.Combine(modDir, "assets", "sounds"));
+            Directory.CreateDirectory(Path.Combine(modDir, "assets", "audio", "sfx"));
             Directory.CreateDirectory(Path.Combine(modDir, "assets", "ui"));
             Directory.CreateDirectory(Path.Combine(modDir, "assets", "lang"));
 
@@ -1160,6 +1224,8 @@ namespace OnRailed.Runtime.Tests
                 File.WriteAllBytes(Path.Combine(modDir, "assets", "textures", "icon.png"), new byte[] { 137, 80, 78, 71 });
                 File.WriteAllBytes(Path.Combine(modDir, "assets", "textures", ".DS_Store"), new byte[] { 0 });
                 File.WriteAllBytes(Path.Combine(modDir, "assets", "sounds", "ding.ogg"), new byte[] { 79, 103, 103, 83 });
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "audio", "chime.wav"), new byte[] { 82, 73, 70, 70 });
+                File.WriteAllBytes(Path.Combine(modDir, "assets", "audio", "sfx", "horn.ogg"), new byte[] { 79, 103, 103, 83 });
                 File.WriteAllText(Path.Combine(modDir, "assets", "ui", "panel.ui.json"), "[[],[],[\"text\",\"hi\"]]");
                 File.WriteAllText(Path.Combine(modDir, "assets", "lang", "en.json"), "{\"sample_mod:hello\":\"Hello!\",\"Settings\":\"Modded Settings\"}");
                 File.WriteAllText(Path.Combine(modDir, "assets", "lang", "ja.json"), "{\"sample_mod:hello\":\"こんにちは！\"}");
@@ -1183,7 +1249,15 @@ namespace OnRailed.Runtime.Tests
                 Assert(catalog.HasModel(new ResourceId("sample_mod", "my_laser_v2")), "Hyphen/dot filename normalization failed.");
                 Assert(catalog.HasSprite(new ResourceId("sample_mod", "icon")), "PNG sprite was not cataloged.");
                 Assert(catalog.RegisteredSprites.Count == 1, ".DS_Store must be ignored by ModAssetCatalog.");
-                Assert(catalog.HasSound(new ResourceId("sample_mod", "ding")), "OGG sound was not cataloged.");
+                Assert(catalog.HasSound(new ResourceId("sample_mod", "ding")) &&
+                       catalog.TryGetSoundPath(new ResourceId("sample_mod", "ding"), out string dingPath) &&
+                       File.Exists(dingPath), "OGG sound in assets/sounds/ was not cataloged.");
+                Assert(catalog.HasSound(new ResourceId("sample_mod", "chime")) &&
+                       catalog.TryGetSoundPath(new ResourceId("sample_mod", "chime"), out string chimePath) &&
+                       File.Exists(chimePath), "WAV sound in assets/audio/ was not cataloged or resolvable via TryGetSoundPath.");
+                Assert(catalog.HasSound(new ResourceId("sample_mod", "sfx/horn")) &&
+                       catalog.TryGetSoundPath(new ResourceId("sample_mod", "sfx/horn"), out string hornPath) &&
+                       File.Exists(hornPath), "Nested OGG sound in assets/audio/sfx/ was not cataloged or resolvable via TryGetSoundPath.");
                 Assert(catalog.TryGetUiJson("sample_mod:panel.ui.json", out string uiJson) && uiJson.Contains("hi"), "UI json lookup failed.");
 
                 // Locale normalization & precedence: exact mod locale -> vanilla locale -> mod "en" fallback
@@ -1246,7 +1320,8 @@ namespace OnRailed.Runtime.Tests
                     "Float/double > 10,000.0 must NOT bind to 100x-scaled slider widget.");
                 Assert(uiJson.Contains("\"OnRailedNumber\",\"cool_mod\",\"Gameplay\",\"LargeInt\""),
                     "Int <= 1,000,000 should bind to slider widget.");
-                Assert(uiJson.Contains("[Host]"), "HostEnforced entries should display [Host] badge.");
+                Assert(uiJson.Contains(ModConfigUiGenerator.WidgetNoticeBanner), "Settings UI should include mode notice banner.");
+                Assert(!uiJson.Contains("[Host]"), "Technical [Host] badge should not clutter user-facing labels.");
                 logMgr.FlushAndClose();
             }
             finally
@@ -1461,7 +1536,7 @@ namespace OnRailed.Runtime.Tests
 
         private static void TestGameplaySchemaHasherM5()
         {
-            string ComputeHash(bool includeMod, bool includeTier, bool includeModule)
+            string ComputeHash(bool includeMod, bool includeTier, bool includeModule, EventPriority? startingTrainPriority = null)
             {
                 var reg = new ModRegistryContainer();
                 var scoped = reg.CreateScopedRegistries("m5", ModEnvironment.Both);
@@ -1472,6 +1547,12 @@ namespace OnRailed.Runtime.Tests
                 if (includeTier)
                 {
                     scoped.Upgrades.RegisterTier(VanillaContentIds.CraftingWagon, 4, new UpgradeTierDefinition.Builder(5).Build());
+                }
+                if (startingTrainPriority.HasValue)
+                {
+                    scoped.Modifiers.RegisterStartingTrainModifier(
+                        new DummyStartingTrainModifier("schema"),
+                        startingTrainPriority.Value);
                 }
                 if (includeModule)
                 {
@@ -1487,8 +1568,14 @@ namespace OnRailed.Runtime.Tests
             string hMod = ComputeHash(true, false, false);
             string hTier = ComputeHash(false, true, false);
             string hModule = ComputeHash(false, false, true);
+            string hStartNormal = ComputeHash(false, false, false, EventPriority.Normal);
+            string hStartHigh = ComputeHash(false, false, false, EventPriority.High);
             Assert(hBase != hMod && hBase != hTier && hBase != hModule,
                 "GameplaySchemaHash must change when modifiers, Lv.4+ tiers, or modules change.");
+            Assert(hBase != hStartNormal,
+                "GameplaySchemaHash must change when a StartingTrainModifier is registered.");
+            Assert(hStartNormal != hStartHigh,
+                "GameplaySchemaHash must change when StartingTrainModifier priority changes.");
         }
 
         private static void TestSaveSidecarV2AndCompat()
@@ -1500,8 +1587,8 @@ namespace OnRailed.Runtime.Tests
                 // 1. V1 backward compat
                 string v1Path = Path.Combine(tempDir, "legacy.sav.onrailed.json");
                 File.WriteAllText(v1Path, "{\"schemaVersion\":1,\"onRailedVersion\":\"0.1.0\",\"gameBuildId\":\"13338815\",\"mods\":[],\"entityTypeMap\":{},\"biomeIdMap\":{}}");
-                SaveSidecarMetadata loadedV1 = SaveSidecarMetadata.Load(v1Path);
-                Assert(loadedV1 != null && loadedV1.SchemaVersion == 1, "Legacy schemaVersion 1 must still load cleanly.");
+                AssertThrows<InvalidDataException>(() => SaveSidecarMetadata.Load(v1Path), "Legacy schemaVersion 1 must be rejected.");
+
 
                 // 2. V2 round-trip + modCustomData + missing module validation
                 var ext = new VanillaTrainExtensionsSaveData();
@@ -1729,6 +1816,234 @@ namespace OnRailed.Runtime.Tests
 
             store.UnpublishAllForMod("mod_a");
             Assert(!modB.Contains(fnId) && !modB.Contains(objId) && !modB.Contains(mapId), "Rollback must remove all endpoints for mod_a.");
+        }
+
+        private sealed class FakeAudioBackend : IAudioBackend
+        {
+            public readonly bool[] Paused = new bool[3];
+            public readonly bool[] Muted = new bool[3];
+            public readonly float[] VanillaVolume = { 0.8f, 1.0f, 0.5f };
+            public readonly float[] Multipliers = { 1.0f, 1.0f, 1.0f };
+            public int PauseToggleCalls;
+            public int StopAllCalls;
+            public AudioBus LastStopBus;
+            public bool LastStopFade;
+
+            public AudioPlaybackHandle PlayFile(string filePath, AudioBus bus, float volume, bool loop) => AudioPlaybackHandle.Invalid;
+            public bool Stop(AudioPlaybackHandle handle) => false;
+            public bool SetVolume(AudioPlaybackHandle handle, float volume) => false;
+            public bool IsPlaying(AudioPlaybackHandle handle) => false;
+            public float GetBusVolume(AudioBus bus)
+            {
+                int i = (int)bus;
+                if (Muted[i]) return 0f;
+                float v = VanillaVolume[i] * Multipliers[i];
+                if (bus == AudioBus.Atmosphere)
+                {
+                    if (Muted[(int)AudioBus.Music]) return 0f;
+                    v *= VanillaVolume[(int)AudioBus.Music] * Multipliers[(int)AudioBus.Music];
+                }
+                return v;
+            }
+            public void SetBusPauseOverride(AudioBus bus, bool active)
+            {
+                Paused[(int)bus] = active;
+                PauseToggleCalls++;
+            }
+            public void SetBusMuteOverride(AudioBus bus, bool active) => Muted[(int)bus] = active;
+            public void SetBusVolumeMultiplier(AudioBus bus, float multiplier) => Multipliers[(int)bus] = multiplier;
+            public void StopAllOnBus(AudioBus bus, bool allowFadeOut)
+            {
+                StopAllCalls++;
+                LastStopBus = bus;
+                LastStopFade = allowFadeOut;
+            }
+            public bool IsBusPaused(AudioBus bus) => Paused[(int)bus] || (bus == AudioBus.Atmosphere && Paused[(int)AudioBus.Music]);
+            public bool IsBusMuted(AudioBus bus) => Muted[(int)bus] || (bus == AudioBus.Atmosphere && Muted[(int)AudioBus.Music]);
+            public void DisposeAll() { }
+        }
+
+        private static void TestHighLevelAudioBusControls()
+        {
+            var catalog = new ModAssetCatalog(null);
+            var coord = new ModAudioCoordinator(catalog, null);
+            IAudioService modA = coord.CreateScopedService("mod_a");
+            IAudioService modB = coord.CreateScopedService("mod_b");
+
+            AssertThrows<ArgumentOutOfRangeException>(() => modA.PauseBus((AudioBus)99), "Invalid bus must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() => modA.AddBusVolumeMultiplier(AudioBus.Music, -0.1f), "Negative multiplier must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() => modA.AddBusVolumeMultiplier(AudioBus.Music, 2.5f), "Multiplier > 2 must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() => modA.AddBusVolumeMultiplier(AudioBus.Music, float.NaN), "NaN multiplier must throw.");
+
+            IDisposable prePauseA = modA.PauseBus(AudioBus.Music);
+            Assert(modA.IsBusPaused(AudioBus.Music) && modA.IsBusPaused(AudioBus.Atmosphere), "Music pause must also pause child Atmosphere.");
+
+            var backend = new FakeAudioBackend();
+            coord.AttachBackend(backend);
+            Assert(backend.Paused[(int)AudioBus.Music] && backend.PauseToggleCalls == 1, "Late backend attach must receive active pause override.");
+
+            IDisposable pauseB = modB.PauseBus(AudioBus.Music);
+            Assert(backend.PauseToggleCalls == 1, "Second pause lease must not redundantly toggle backend.");
+            prePauseA.Dispose();
+            prePauseA.Dispose();
+            Assert(backend.Paused[(int)AudioBus.Music], "Bus must stay paused while modB still holds a lease.");
+            pauseB.Dispose();
+            Assert(!backend.Paused[(int)AudioBus.Music] && !modA.IsBusPaused(AudioBus.Music), "Bus must resume once all leases are disposed.");
+
+            IDisposable duckA = modA.AddBusVolumeMultiplier(AudioBus.Music, 0.5f);
+            IDisposable duckB = modB.AddBusVolumeMultiplier(AudioBus.Music, 0.25f);
+            Assert(Math.Abs(backend.Multipliers[(int)AudioBus.Music] - 0.125f) < 1e-5f, "Ducking multipliers must compose multiplicatively.");
+            Assert(Math.Abs(modA.GetBusVolume(AudioBus.Music) - 0.1f) < 1e-5f, "Effective bus volume must be 0.8 * 0.125 = 0.1.");
+
+            IDisposable muteA = modA.MuteBus(AudioBus.Effects);
+            Assert(backend.Muted[(int)AudioBus.Effects] && modB.IsBusMuted(AudioBus.Effects), "MuteBus must activate backend mute.");
+
+            modA.StopAllOnBus(AudioBus.Music);
+            Assert(backend.StopAllCalls == 1 && backend.LastStopBus == AudioBus.Music && backend.LastStopFade, "1-arg StopAllOnBus must default to fade-out.");
+            modB.StopAllOnBus(AudioBus.Effects, false);
+            Assert(backend.StopAllCalls == 2 && backend.LastStopBus == AudioBus.Effects && !backend.LastStopFade, "2-arg StopAllOnBus(false) must pass immediate cut.");
+
+            coord.ReleaseAllForMod("mod_a");
+            Assert(!backend.Muted[(int)AudioBus.Effects], "Rollback must unmute Effects owned by mod_a.");
+            Assert(Math.Abs(backend.Multipliers[(int)AudioBus.Music] - 0.25f) < 1e-5f, "Rollback of mod_a must leave mod_b's 0.25x ducking intact.");
+
+            coord.Shutdown();
+            Assert(Math.Abs(backend.Multipliers[(int)AudioBus.Music] - 1.0f) < 1e-5f, "Shutdown must reset bus volume multiplier to 1.0.");
+            duckA.Dispose();
+            duckB.Dispose();
+            muteA.Dispose();
+        }
+
+        private static void TestPerSaveModConfigsAndHostFollowAll()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_savecfg_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var core = new CoreConfig();
+                var logMgr = LogManager.Initialize(tempDir, LogLevel.Warn, 1, null);
+                var manifest = new ModManifest
+                {
+                    SchemaVersion = 1,
+                    Id = "rewind_test",
+                    Version = "0.1.0",
+                    Name = "Rewind Test",
+                    Environment = "both"
+                };
+                var mod = new DiscoveredMod(tempDir, Path.Combine(tempDir, "onrailed.mod.json"), manifest, SemVersion.Parse("0.1.0"), ModEnvironment.Both);
+                var res = new ModResolutionResult(new List<DiscoveredMod> { mod }, new List<RejectedMod>(), new List<string>());
+                var session = new RuntimeSession(tempDir, new SemVersion(0, 1, 0), "13338815", core, logMgr, res);
+                session.SetInitializedMods(new List<ModMetadata> { mod.Metadata });
+
+                string cfgPath = Path.Combine(tempDir, "rewind_test.json");
+                var cfg = new JsonModConfig(cfgPath);
+                IConfigEntry<float> historySec = cfg.Bind("Gameplay", "rewind_history_seconds", 60.0f, "Seconds", SyncPolicy.HostEnforced);
+                IConfigEntry<float> seVol = cfg.Bind("Audio", "se_volume", 1.0f, "Volume", SyncPolicy.LocalOnly);
+                cfg.Save();
+                session.RegisterModConfig("rewind_test", cfg);
+
+                // Enter per-save scope and edit without polluting global disk config
+                session.EnterSaveConfigScope();
+                Assert(session.HasActiveSaveConfigScope, "Save config scope should be active.");
+                cfg.TrySetValueRespectingSaveScope(historySec, 30.0f);
+                cfg.TrySetValueRespectingSaveScope(seVol, 0.5f);
+                Assert(Math.Abs(historySec.Value - 30.0f) < 1e-5f, "Save-scoped value must take effect.");
+                Assert(Math.Abs(seVol.Value - 0.5f) < 1e-5f, "Save-scoped LocalOnly value must take effect.");
+
+                // Save sidecar and verify round-trip
+                SaveSidecarMetadata sidecar = session.CreateSaveSidecar();
+                string sidecarPath = SaveSidecarMetadata.GetSidecarPath(Path.Combine(tempDir, "slot1.sav"));
+                sidecar.SaveAtomic(sidecarPath);
+
+                // Clearing save scope must restore global defaults (60.0 / 1.0)
+                session.ClearSaveConfigOverrides();
+                Assert(!session.HasActiveSaveConfigScope, "Save config scope should be cleared.");
+                Assert(Math.Abs(historySec.Value - 60.0f) < 1e-5f, "Global value must remain 60.0 after leaving save scope.");
+                Assert(Math.Abs(seVol.Value - 1.0f) < 1e-5f, "Global LocalOnly value must remain 1.0.");
+
+                // Reload sidecar and apply per-save overrides
+                SaveSidecarMetadata reloaded = SaveSidecarMetadata.Load(sidecarPath);
+                Assert(reloaded.ModConfigs != null && reloaded.ModConfigs.ContainsKey("rewind_test"), "Sidecar must persist modConfigs.");
+                session.ApplySaveConfigOverrides(reloaded.ModConfigs);
+                Assert(Math.Abs(historySec.Value - 30.0f) < 1e-5f && Math.Abs(seVol.Value - 0.5f) < 1e-5f,
+                    "Applying reloaded sidecar modConfigs must restore both HostEnforced and LocalOnly per-save values.");
+
+                // Host-follow-all multiplayer export must include LocalOnly entries too, and remote apply must override both!
+                Dictionary<string, Dictionary<string, string>> exportedAll = session.ExportAllHostEnforcedConfigs();
+                Assert(exportedAll.ContainsKey("rewind_test") &&
+                       exportedAll["rewind_test"].ContainsKey("Gameplay\0rewind_history_seconds") &&
+                       exportedAll["rewind_test"].ContainsKey("Audio\0se_volume"),
+                    "ExportAllHostEnforcedConfigs must export all entries (including LocalOnly) for host-follow-all sync.");
+
+                session.ClearSaveConfigOverrides();
+                session.ApplyRemoteHostEnforcedConfigs(exportedAll);
+                Assert(Math.Abs(historySec.Value - 30.0f) < 1e-5f && Math.Abs(seVol.Value - 0.5f) < 1e-5f,
+                    "Client ApplyRemoteHostEnforcedConfigs must mirror ALL Host settings (including LocalOnly).");
+
+                session.ClearAllRemoteConfigOverrides();
+                Assert(Math.Abs(historySec.Value - 60.0f) < 1e-5f && Math.Abs(seVol.Value - 1.0f) < 1e-5f,
+                    "Disconnecting must restore local values cleanly.");
+
+                logMgr.FlushAndClose();
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestModConfigUiRedesignedAndReadOnly()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_ui_redesign_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var core = new CoreConfig();
+                var logMgr = LogManager.Initialize(tempDir, LogLevel.Warn, 1, null);
+                var manifest = new ModManifest
+                {
+                    SchemaVersion = 1,
+                    Id = "ui_mod",
+                    Version = "1.2.3",
+                    Name = "UI Mod",
+                    Environment = "both"
+                };
+                var mod = new DiscoveredMod(tempDir, Path.Combine(tempDir, "onrailed.mod.json"), manifest, SemVersion.Parse("1.2.3"), ModEnvironment.Both);
+                var res = new ModResolutionResult(new List<DiscoveredMod> { mod }, new List<RejectedMod>(), new List<string>());
+                var session = new RuntimeSession(tempDir, new SemVersion(0, 1, 0), "13338815", core, logMgr, res);
+                session.SetInitializedMods(new List<ModMetadata> { mod.Metadata });
+
+                var cfg = new JsonModConfig(Path.Combine(tempDir, "ui_mod.json"));
+                cfg.Bind("Gameplay", "armed_window_seconds", 5.0f, "Arm window", SyncPolicy.HostEnforced);
+                cfg.Bind("Audio", "se_volume", 1.0f, "SE volume", SyncPolicy.LocalOnly);
+                session.RegisterModConfig("ui_mod", cfg);
+
+                Assert(ModConfigUiGenerator.HumanizeKey("armed_window_seconds") == "Armed Window Seconds", "snake_case humanization failed.");
+                Assert(ModConfigUiGenerator.HumanizeKey("se_volume") == "SE Volume", "SE acronym humanization failed.");
+                Assert(ModConfigUiGenerator.FormatSliderNumberDisplay(typeof(float), 500) == "5.00", "Float slider display must format 500 -> 5.00.");
+                Assert(ModConfigUiGenerator.FormatSliderNumberDisplay(typeof(int), 42) == "42", "Int slider display must remain integer.");
+
+                string editableJson = ModConfigUiGenerator.GenerateSettingsUiJson(session, forceReadOnly: false, lobbyDirectMode: false);
+                JArray.Parse(editableJson);
+                Assert(editableJson.Contains(ModConfigUiGenerator.WidgetModHeader), "Must emit non-focusable OnRailedModHeader.");
+                Assert(editableJson.Contains(ModConfigUiGenerator.WidgetSectionHeader), "Must emit non-focusable OnRailedSectionHeader.");
+                Assert(editableJson.Contains(ModConfigUiGenerator.WidgetHelpFooter), "Must emit OnRailedHelpFooter.");
+                Assert(editableJson.Contains("\"EnableUnevenScroll\":true"), "Must enable uneven scroll for styled headers.");
+
+                // Non-host lobby read-only mode must convert every editable widget to OnRailedReadOnlyRow and omit SetFocus:menuDiv
+                string roLobbyJson = ModConfigUiGenerator.GenerateSettingsUiJson(session, forceReadOnly: true, lobbyDirectMode: true);
+                JArray.Parse(roLobbyJson);
+                Assert(roLobbyJson.Contains(ModConfigUiGenerator.WidgetNoticeBanner), "Read-only mode must show notice banner.");
+                Assert(roLobbyJson.Contains(ModConfigUiGenerator.WidgetReadOnlyRow), "Read-only mode must render OnRailedReadOnlyRow.");
+                Assert(!roLobbyJson.Contains(ModConfigUiGenerator.WidgetNumber), "Read-only mode must NOT render interactive sliders.");
+                Assert(!roLobbyJson.Contains("SetFocus:menuDiv"), "Lobby direct mode must omit OnFocusLose:SetFocus:menuDiv for single-ESC close.");
+
+                logMgr.FlushAndClose();
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
 
         private static void AssertThrows<T>(Action action, string message) where T : Exception

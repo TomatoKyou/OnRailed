@@ -1,0 +1,86 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "OnRailed Contributors",
+  "classifications": [ "OnRailed", "Unrailed", "Mod", "Game" ],
+  "identity": "OnRailed.Mod.CSharp",
+  "name": "OnRailed Mod (Unrailed!)",
+  "shortName": "onrailed-mod",
+  "sourceName": "MyOnRailedMod",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "symbols": {
+    "modId": {
+      "type": "parameter",
+      "datatype": "string",
+      "defaultValue": "my_onrailed_mod",
+      "replaces": "my_onrailed_mod",
+      "description": "Unique lowercase mod identifier (e.g. my_custom_wagon)."
+    },
+    "modAuthor": {
+      "type": "parameter",
+      "datatype": "string",
+      "defaultValue": "ModAuthor",
+      "replaces": "ModAuthor",
+      "description": "Author name written into onrailed.mod.json."
+    },
+    "environment": {
+      "type": "parameter",
+      "datatype": "choice",
+      "defaultValue": "both",
+      "replaces": "MOD_ENVIRONMENT_VALUE",
+      "choices": [
+        {
+          "choice": "both",
+          "description": "Required on both Host and Clients (gameplay/content mods)."
+        },
+        {
+          "choice": "client",
+          "description": "Client-side only (visuals/HUD/local QoL; vanilla multiplayer compatible)."
+        },
+        {
+          "choice": "host",
+          "description": "Host-side only."
+        }
+      ],
+      "description": "Target mod environment (both, client, or host)."
+    },
+    "lowLevel": {
+      "type": "parameter",
+      "datatype": "bool",
+      "defaultValue": "false",
+      "description": "Opt in to OnRailed.Api.LowLevel (sets usesLowLevelApi in onrailed.mod.json)."
+    },
+    "usesLowLevelJson": {
+      "type": "generated",
+      "generator": "switch",
+      "replaces": "USES_LOW_LEVEL_VALUE",
+      "parameters": {
+        "evaluator": "C++",
+        "datatype": "string",
+        "cases": [
+          {
+            "condition": "(lowLevel)",
+            "value": "true"
+          },
+          {
+            "condition": "(!lowLevel)",
+            "value": "false"
+          }
+        ]
+      }
+    },
+    "apiVersion": {
+      "type": "parameter",
+      "datatype": "string",
+      "defaultValue": "0.1.0",
+      "replaces": "0.1.0-API",
+      "description": "Version of the OnRailed.Api NuGet package to reference."
+    }
+  },
+  "primaryOutputs": [
+    { "path": "MyOnRailedMod.csproj" }
+  ]
+}

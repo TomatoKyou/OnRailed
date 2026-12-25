@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json.schemastore.org/dotnetcli.host",
+  "symbolInfo": {
+    "modId": {
+      "longName": "mod-id",
+      "shortName": "m"
+    },
+    "modAuthor": {
+      "longName": "mod-author",
+      "shortName": ""
+    },
+    "environment": {
+      "longName": "environment",
+      "shortName": "e"
+    },
+    "lowLevel": {
+      "longName": "low-level",
+      "shortName": ""
+    },
+    "apiVersion": {
+      "longName": "api-version",
+      "shortName": ""
+    }
+  }
+}

@@ -38,6 +38,7 @@ namespace OnRailed.GameBridge.Assets
         private static ConstructorInfo _meshPartCtor;
         private static MethodInfo _meshPartSetId;
         private static Type _animEnumType;
+        private static FieldInfo _animFrameDurationsField;
         private static Type _gameModelType;
         private static ConstructorInfo _gameModelCtor;
         private static FieldInfo _modelsDictField;
@@ -66,8 +67,9 @@ namespace OnRailed.GameBridge.Assets
             _meshDataAddIndex = symbols.ResolveMethod(SymbolKeys.Methods.MeshDataAddIndex);
             _meshPartType = symbols.ResolveType(SymbolKeys.Types.MeshPart);
             _meshPartCtor = symbols.ResolveConstructor(SymbolKeys.Methods.MeshPartCtor);
-            _meshPartSetId = symbols.ResolveMethod(SymbolKeys.Methods.MeshPartSetId);
+            _meshPartSetId = ResolveMeshPartSetId(_meshPartType, symbols.ResolveMethod(SymbolKeys.Methods.MeshPartSetId), logger);
             _animEnumType = symbols.ResolveType(SymbolKeys.Types.ModelAnimationType);
+            _animFrameDurationsField = ResolveAnimFrameDurationsField(_animEnumType);
             _gameModelType = symbols.ResolveType(SymbolKeys.Types.GameModel);
             _gameModelCtor = symbols.ResolveConstructor(SymbolKeys.Methods.GameModelCtor);
             _modelsDictField = symbols.ResolveField(SymbolKeys.Fields.AssetModelsDict);
@@ -111,6 +113,7 @@ namespace OnRailed.GameBridge.Assets
                           _meshDataAddIndex != null &&
                           _meshPartCtor != null &&
                           _meshPartSetId != null &&
+                          !_meshPartSetId.IsPrivate &&
                           _animEnumType != null &&
                           _gameModelCtor != null &&
                           _modelsDictField != null &&
@@ -160,6 +163,15 @@ namespace OnRailed.GameBridge.Assets
                     lock (modelsDict)
                     {
                         modelsDict[parsed.ModelKey] = gameModel;
+                        if (parsed.Id.IsValid &&
+                            !parsed.Id.Path.StartsWith("models/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string prefixedAlias = parsed.Id.Namespace + ":models/" + parsed.Id.Path;
+                            if (!modelsDict.Contains(prefixedAlias))
+                            {
+                                modelsDict[prefixedAlias] = gameModel;
+                            }
+                        }
                         if (!string.IsNullOrEmpty(parsed.VanillaOverrideKey))
                         {
                             modelsDict[parsed.VanillaOverrideKey] = gameModel;
@@ -227,12 +239,13 @@ namespace OnRailed.GameBridge.Assets
                         _meshDataAddIndex.Invoke(kc, new object[] { frame.Indices[idx] });
                     }
 
-                    object part = _meshPartCtor.Invoke(new object[] { kc, null });
+                    object part = _meshPartCtor.Invoke(new object[] { kc, (Matrix?)Matrix.Identity });
                     partList.Add(part);
                 }
 
                 if (partList.Count > 0)
                 {
+                    EnsureAnimationFrameDurations(animKey, partList.Count);
                     animDict[animKey] = partList;
                 }
             }
@@ -255,6 +268,92 @@ namespace OnRailed.GameBridge.Assets
                 parsed.ModelKey,
                 parsed.Group ?? string.Empty
             });
+        }
+
+        private static MethodInfo ResolveMeshPartSetId(Type meshPartType, MethodInfo symbolResolved, IModLogger logger)
+        {
+            // h.hl declares TWO void(int) instance methods:
+            //   private void A(int)  -> sets atz (triangle count, overwritten lazily by f())
+            //   internal void a(int) -> sets aUE (mesh ID index into L.Lg.BsK / g.gr.aOF)
+            // Guard against stale/unfiltered symbol bindings resolving to private A(int), which leaves
+            // aUE == 0 and causes every custom .vox/.obj model to draw BsK[0] instead of its own mesh!
+            if (symbolResolved != null && !symbolResolved.IsPrivate)
+            {
+                return symbolResolved;
+            }
+
+            if (meshPartType != null)
+            {
+                MethodInfo[] methods = meshPartType.GetMethods(
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    MethodInfo m = methods[i];
+                    if (m.IsPrivate || m.ReturnType != typeof(void)) continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(int))
+                    {
+                        if (symbolResolved != null && symbolResolved != m)
+                        {
+                            logger?.Warn(
+                                "AssetModels: Overriding private MeshPart.SetId binding '" +
+                                symbolResolved.DeclaringType?.FullName + "::" + symbolResolved.Name +
+                                "' with non-private mesh ID setter '" + m.DeclaringType?.FullName + "::" + m.Name + "'.");
+                        }
+                        return m;
+                    }
+                }
+            }
+
+            return symbolResolved;
+        }
+
+        private static FieldInfo ResolveAnimFrameDurationsField(Type animEnumType)
+        {
+            Type containerType = animEnumType?.DeclaringType;
+            if (containerType == null) return null;
+
+            Type expectedDictType = typeof(Dictionary<,>).MakeGenericType(animEnumType, typeof(float[]));
+            FieldInfo[] fields = containerType.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                if (fields[i].FieldType == expectedDictType)
+                {
+                    return fields[i];
+                }
+            }
+            return null;
+        }
+
+        private static void EnsureAnimationFrameDurations(object animKey, int frameCount)
+        {
+            if (frameCount <= 1 || _animFrameDurationsField == null || animKey == null) return;
+            try
+            {
+                if (!(_animFrameDurationsField.GetValue(null) is IDictionary durationsDict)) return;
+                lock (durationsDict)
+                {
+                    if (durationsDict.Contains(animKey) && durationsDict[animKey] is float[] existing)
+                    {
+                        if (existing.Length < frameCount)
+                        {
+                            var expanded = new float[frameCount];
+                            Array.Copy(existing, expanded, existing.Length);
+                            for (int i = existing.Length; i < frameCount; i++) expanded[i] = 1f;
+                            durationsDict[animKey] = expanded;
+                        }
+                    }
+                    else
+                    {
+                        var created = new float[frameCount];
+                        for (int i = 0; i < frameCount; i++) created[i] = 1f;
+                        durationsDict[animKey] = created;
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static void OnLoadSpritesPostfix(object __instance)

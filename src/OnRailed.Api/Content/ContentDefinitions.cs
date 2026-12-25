@@ -24,7 +24,10 @@ namespace OnRailed.Api.Content
         /// <summary>Gets the station shop placement rule.</summary>
         public WagonShopRule ShopRule { get; }
 
-        /// <summary>Gets the companion bot AI interaction hint.</summary>
+        /// <summary>
+        /// Gets the metadata role hint for this wagon.
+        /// Note: vanilla companion Bot AI treats custom wagons as collision-only and ignores them for task targeting.
+        /// </summary>
         public BotInteractionArchetype BotHint { get; }
 
         /// <summary>Gets the optional factory creating one <see cref="WagonBehavior"/> per spawned wagon instance.</summary>
@@ -181,7 +184,10 @@ namespace OnRailed.Api.Content
                 return this;
             }
 
-            /// <summary>Sets the companion bot AI archetype hint.</summary>
+            /// <summary>
+            /// Sets the metadata role hint for this wagon.
+            /// Note: vanilla companion Bot AI treats custom wagons as collision-only and ignores them for task targeting.
+            /// </summary>
             public Builder WithBotArchetype(BotInteractionArchetype hint)
             {
                 if (!Enum.IsDefined(typeof(BotInteractionArchetype), hint))

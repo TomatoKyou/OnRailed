@@ -190,7 +190,7 @@ namespace OnRailed.Runtime
                     scopedNetwork,
                     scopedServices,
                     session.Assets,
-                    session.Audio,
+                    session.Audio.CreateScopedService(modId),
                     session.Localization,
                     lowLevelFactory);
 
@@ -269,6 +269,7 @@ namespace OnRailed.Runtime
 
                     session.EventBus.UnsubscribeAllForMod(modId);
                     session.Registries.UnregisterAllForMod(modId);
+                    session.Audio.ReleaseAllForMod(modId);
                     session.Multiplayer.UnregisterAllChannelsForMod(modId);
                     session.ServiceRegistry.UnpublishAllForMod(modId);
                     session.LowLevelInterop.UnpublishAllForMod(modId);
@@ -338,7 +339,7 @@ namespace OnRailed.Runtime
                         session.Multiplayer.CreateScopedNetworkService(modId),
                         session.ServiceRegistry.CreateScopedRegistry(modId),
                         session.Assets,
-                        session.Audio,
+                        session.Audio.CreateScopedService(modId),
                         session.Localization,
                         postLowLevelFactory));
                 }
@@ -349,6 +350,7 @@ namespace OnRailed.Runtime
                     try { handle.Entrypoint.OnShutdown(); } catch { }
                     session.EventBus.UnsubscribeAllForMod(modId);
                     session.Registries.UnregisterAllForMod(modId);
+                    session.Audio.ReleaseAllForMod(modId);
                     session.Multiplayer.UnregisterAllChannelsForMod(modId);
                     session.ServiceRegistry.UnpublishAllForMod(modId);
                     session.LowLevelInterop.UnpublishAllForMod(modId);

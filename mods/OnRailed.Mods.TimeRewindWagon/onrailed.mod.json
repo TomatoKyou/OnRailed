@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "time_rewind_wagon",
+  "version": "0.1.0",
+  "name": "Time Rewind Wagon (Rubik's Cube)",
+  "description": "Multiplayer-compatible custom wagon carrying an animated 3x3x3 Rubik's Cube that rewinds the last 15 seconds of gameplay at 3x speed with grayscale and circular color-inversion post-processing.",
+  "authors": ["OnRailed"],
+  "license": "MIT",
+  "environment": "both",
+  "usesLowLevelApi": true,
+  "entrypoints": {
+    "main": [
+      "OnRailed.Mods.TimeRewindWagon.TimeRewindWagonMod, TimeRewindWagon.dll"
+    ]
+  },
+  "depends": {
+    "onrailed": ">=0.1.0 <1.0.0",
+    "unrailed": ">=13338815"
+  }
+}

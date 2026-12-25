@@ -49,13 +49,11 @@ namespace OnRailed.Runtime.Persistence
 
     /// <summary>
     /// Sidecar metadata file (*.sav.onrailed.json / *.rep.onrailed.json) accompanying vanilla save/replay files
-    /// without altering a single byte of the vanilla binary stream (Design Section 10.1).
-    /// Supports backward-compatible loading of schemaVersion 1 and persists M5 vanillaTrainExtensions
-    /// plus forward-compatible M5.5 modCustomData in schemaVersion 2.
+    /// without altering a single byte of the vanilla binary stream.
+    /// Persists required mods, entity/biome ID maps, vanilla train extensions, mod custom data, and per-save mod configs.
     /// </summary>
     public sealed class SaveSidecarMetadata
     {
-        public const int LegacySchemaVersion = 1;
         public const int CurrentSchemaVersion = 2;
         public const string SidecarSuffix = ".onrailed.json";
 
@@ -83,6 +81,13 @@ namespace OnRailed.Runtime.Persistence
         [JsonProperty("modCustomData", NullValueHandling = NullValueHandling.Ignore)]
         public Dictionary<string, JToken> ModCustomData { get; set; }
 
+        /// <summary>
+        /// Per-save mod configuration snapshot: modId -> section -> key -> value.
+        /// Optional for backward compatibility with older schemaVersion 1/2 saves.
+        /// </summary>
+        [JsonProperty("modConfigs", NullValueHandling = NullValueHandling.Ignore)]
+        public Dictionary<string, Dictionary<string, Dictionary<string, JToken>>> ModConfigs { get; set; }
+
         public static string GetSidecarPath(string saveOrReplayFilePath)
         {
             if (string.IsNullOrWhiteSpace(saveOrReplayFilePath))
@@ -100,7 +105,8 @@ namespace OnRailed.Runtime.Persistence
             IReadOnlyDictionary<ushort, ResourceId> entityIdToResource,
             IReadOnlyDictionary<int, ResourceId> biomeIdToResource,
             VanillaTrainExtensionsSaveData vanillaTrainExtensions = null,
-            Dictionary<string, JToken> modCustomData = null)
+            Dictionary<string, JToken> modCustomData = null,
+            Dictionary<string, Dictionary<string, Dictionary<string, JToken>>> modConfigs = null)
         {
             var sidecar = new SaveSidecarMetadata
             {
@@ -112,6 +118,9 @@ namespace OnRailed.Runtime.Persistence
                     : null,
                 ModCustomData = (modCustomData != null && modCustomData.Count > 0)
                     ? modCustomData
+                    : null,
+                ModConfigs = (modConfigs != null && modConfigs.Count > 0)
+                    ? modConfigs
                     : null
             };
 
@@ -237,7 +246,7 @@ namespace OnRailed.Runtime.Persistence
 
             string json = File.ReadAllText(sidecarPath, Encoding.UTF8);
             SaveSidecarMetadata metadata = JsonConvert.DeserializeObject<SaveSidecarMetadata>(json);
-            if (metadata == null || (metadata.SchemaVersion != LegacySchemaVersion && metadata.SchemaVersion != CurrentSchemaVersion))
+            if (metadata == null || metadata.SchemaVersion != CurrentSchemaVersion)
             {
                 throw new InvalidDataException(
                     "Unsupported or corrupt OnRailed save sidecar schema at '" + sidecarPath + "'.");

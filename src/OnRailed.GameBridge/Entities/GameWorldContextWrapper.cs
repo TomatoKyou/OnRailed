@@ -83,7 +83,7 @@ namespace OnRailed.GameBridge.Entities
             set { ModdedEntityRuntimeBridge.SetEntityVelocity(_native, value); }
         }
 
-        public bool IsHeldOrStored => !GameWorldContextWrapper.IsDroppedOnGround(_native);
+        public bool IsHeldOrStored => GameWorldContextWrapper.IsHeldOrStoredNative(_native);
         public bool IsAlive => !ModdedEntityRuntimeBridge.IsEntityDisposed(_native);
 
         public GameWorldEntityWrapper(object native, WorldEntityKind kind, ResourceId defId)
@@ -180,7 +180,7 @@ namespace OnRailed.GameBridge.Entities
 
             _trainSystemType = symbols.ResolveType(SymbolKeys.Types.TrainSystem);
             _dynamicBaseType = symbols.ResolveType(SymbolKeys.Types.DynamicObjectBase);
-            _groundContainerType = _dynamicBaseType?.Assembly.GetType("N.NW", throwOnError: false);
+            _groundContainerType = symbols.ResolveType(SymbolKeys.Types.TileCellBase);
             _trainsField = symbols.ResolveField(SymbolKeys.Fields.TrainSystemTrains);
             _tileGridCoordType = symbols.ResolveType(SymbolKeys.Types.TileGridCoord);
             _waterTileType = symbols.ResolveType(SymbolKeys.Types.WaterTileCell);
@@ -190,7 +190,14 @@ namespace OnRailed.GameBridge.Entities
             _railCtor = symbols.ResolveConstructor(SymbolKeys.Methods.RailTrackCtor);
             if (_dynamicBaseType != null)
             {
-                _canPickUpProp = _dynamicBaseType.GetProperty("DcY", BindingFlags.Instance | BindingFlags.Public);
+                // On n.nn (DynamicObjectBase), CanPickUp is virtual bool DcM (getter aP),
+                // which o.or overrides under the obfuscated property name DcY (same virtual slot aP).
+                _canPickUpProp = _dynamicBaseType.GetProperty("DcM", BindingFlags.Instance | BindingFlags.Public);
+                if (_canPickUpProp == null)
+                {
+                    _session?.CreateLogger("GameWorldContext").Warn(
+                        "Failed to resolve DynamicObjectBase.DcM (CanPickUp); non-pickable vanilla items may not be excluded from IsDroppedOnGround.");
+                }
             }
             if (_railType != null)
             {
@@ -765,12 +772,18 @@ namespace OnRailed.GameBridge.Entities
             return QueryEntitiesFiltered(center, radius, scanPhysicsActors: true, scanTileObjects: true, filter: null);
         }
 
-        internal static bool IsDroppedOnGround(object native)
+        internal static bool IsHeldOrStoredNative(object native)
         {
             if (native == null) return false;
             object parent = ModdedEntityRuntimeBridge.GetParent(native);
-            bool onGround = parent == null || (_groundContainerType != null && _groundContainerType.IsInstanceOfType(parent));
-            if (!onGround) return false;
+            if (parent == null) return false;
+            return _groundContainerType == null || !_groundContainerType.IsInstanceOfType(parent);
+        }
+
+        internal static bool IsDroppedOnGround(object native)
+        {
+            if (native == null) return false;
+            if (IsHeldOrStoredNative(native)) return false;
 
             // Never treat placed/connected/station rails (o.or and subclasses like PQ) as loose dropped items.
             if (_railType != null && _railType.IsInstanceOfType(native))
@@ -785,8 +798,9 @@ namespace OnRailed.GameBridge.Entities
                 catch { return false; }
             }
 
-            // Respect native CanPickUp (DcY) so placed tracks, lit dynamite, or locked objects are excluded.
-            if (_canPickUpProp != null)
+            // Respect native CanPickUp (n.nn::DcM, overridden by o.or::DcY) on vanilla entities so placed tracks,
+            // lit dynamite, or locked objects are excluded. Custom mod items default DcM=false on n.nn, so skip for proxies.
+            if (_canPickUpProp != null && !(native is IModdedEntityProxy))
             {
                 try
                 {

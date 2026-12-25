@@ -890,7 +890,7 @@ namespace OnRailed.GameBridge.Entities
                     try { _layoutChildren?.Invoke(_native, null); } catch { }
                     if (IsCustomWagon)
                     {
-                        ModdedEntityRuntimeBridge.NotifyCustomWagonItemExtracted(_native, itemId);
+                        ModdedEntityRuntimeBridge.NotifyCustomWagonItemExtracted(_native, c, itemId);
                     }
                     return c;
                 }

@@ -1849,6 +1849,7 @@ namespace OnRailed.GameBridge.Symbols
                             meshPartType,
                             m => !m.IsStatic &&
                                  !m.IsConstructor &&
+                                 !m.IsPrivate &&
                                  m.ReturnType.FullName == "System.Void" &&
                                  m.Parameters.Count == 1 &&
                                  m.Parameters[0].ParameterType.FullName == "System.Int32" &&

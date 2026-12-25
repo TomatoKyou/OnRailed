@@ -638,10 +638,10 @@ Unrailed-modding/
 2. **Milestone 1 — `OnRailed.Runtime` & 安全隔離基盤［完了］**: `onrailed.mod.json` ローダー、SemVer依存解決、構造化ロガー、Config管理、2フェーズ Fail-Closed 初期化、クラッシュ送信遮断・セーブ保存先分離・ロビー/ランキング隔離。
 3. **Milestone 2 — `OnRailed.SymbolMapper` & Lifecycle / EventBus［完了］**: アンカー駆動シンボル解決ツールと実行時バインダ、ライフサイクル、ロックフリー・サーキットブレーカー付きイベントバス、`context.Services` 連携基盤。
 4. **Milestone 3 — Registry・`Reflection.Emit` 動的型生成・Photonマルチ同期［完了］**: `ResourceId` レジストリ凍結、`OnRailed.DynamicEntities` 型生成と `j.jc.A()` Postfix（ライブ再同期対応）、Photon Event `180..183` ハンドシェイク（`GameplaySchemaHash`・メインスレッドディスパッチ）、`*.sav.onrailed.json` / `*.rep.onrailed.json` サイドカー永続化。
-5. **Milestone 4 — アセット & UI パイプライン（次フェーズ）**: `.vox`/`.obj` → `h.hM` 注入、`.png` 動的アトラス → `L.Lg.Bsl` 注入、`libfmod` 音声再生、多言語 `H.HU` 統合、JSON UI DSL フックとMod設定UI自動生成。
-6. **Milestone 5 — Content API 群およびバニラ列車・貨車改変／アップグレード拡張 API**: カスタム貨車・アイテム・エンティティ・バイオーム・ゲームモード振る舞いAPIに加え、バニラ機関車・貨車パラメータの競合解決付き Modifier API、Lv.4+ レベル上限解放・ショップ抽選フック・特殊モジュール後付け機能、およびバニラ貨車インスタンス拡張データの Photon/サイドカー同期（第5.4節）とサンプルMod群。
-7. **Milestone 5.5（M5 併設） — Low-Level API（Escape Hatch / `OnRailed.Api.LowLevel`）**: `"usesLowLevelApi": true` オプトイン管理・クラッシュログ切り分け機構の下での SymbolResolver（独自アンカー登録）、Scoped Harmony Patch、Raw Network Channel、Arbitrary Save Sidecar、Raw FNA Render & Input Hooks、および疎結合 Mod-to-Mod Interop API（第5.5節）。
-8. **Milestone 6 — SDK・テンプレート・インストーラ整備**: `OnRailed.Api` NuGetパッケージ、`dotnet new onrailed-mod` テンプレート、`OnRailed.Installer`、ドキュメント公開。
+5. **Milestone 4 — アセット & UI パイプライン［完了］**: `.vox`/`.obj` → `h.hM` 注入、`.png` 動的アトラス → `L.Lg.Bsl` 注入、`libfmod` 音声再生、多言語 `H.HU` 統合、JSON UI DSL フックとMod設定UI自動生成。
+6. **Milestone 5 — Content API 群およびバニラ列車・貨車改変／アップグレード拡張 API［完了］**: カスタム貨車・アイテム・エンティティ・バイオーム・ゲームモード振る舞いAPIに加え、バニラ機関車・貨車パラメータの競合解決付き Modifier API、Lv.4+ レベル上限解放・ショップ抽選フック・特殊モジュール後付け機能、およびバニラ貨車インスタンス拡張データの Photon/サイドカー同期（第5.4節）とサンプルMod群。
+7. **Milestone 5.5（M5 併設） — Low-Level API（Escape Hatch / `OnRailed.Api.LowLevel`）［完了］**: `"usesLowLevelApi": true` オプトイン管理・クラッシュログ切り分け機構の下での SymbolResolver（独自アンカー登録）、Scoped Harmony Patch、Raw Network Channel、Arbitrary Save Sidecar、Raw FNA Render & Input Hooks、および疎結合 Mod-to-Mod Interop API（第5.5節）。
+8. **Milestone 6 — SDK・テンプレート・インストーラ整備［完了］**: `OnRailed.Api` NuGetパッケージ、`dotnet new onrailed-mod` テンプレート、`OnRailed.Installer`、README・配布パッケージ公開。
 
 ---
 

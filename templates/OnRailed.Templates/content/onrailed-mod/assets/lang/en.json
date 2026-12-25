@@ -1,0 +1,4 @@
+{
+  "my_onrailed_mod:config.General.enabled": "Enable Mod",
+  "my_onrailed_mod:config.General.enabled.desc": "Enable or disable this mod's behavior"
+}

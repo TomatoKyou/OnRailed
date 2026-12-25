@@ -107,6 +107,23 @@ namespace OnRailed.GameBridge.LowLevel
             {
                 TryProtect(symbols.ResolveMethodBase(protectedSymbolKeys[i]));
             }
+
+            MethodInfo unhandled = symbols.ResolveMethod(SymbolKeys.Methods.CrashOnUnhandledException);
+            if (unhandled?.DeclaringType != null)
+            {
+                MethodInfo[] methods = unhandled.DeclaringType.GetMethods(
+                    BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    ParameterInfo[] ps = methods[i].GetParameters();
+                    if (ps.Length == 2 &&
+                        ps[0].ParameterType == typeof(object) &&
+                        ps[1].ParameterType == typeof(System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs))
+                    {
+                        TryProtect(methods[i]);
+                    }
+                }
+            }
         }
 
         private void TryProtect(MethodBase method)

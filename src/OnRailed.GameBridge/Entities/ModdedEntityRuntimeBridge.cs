@@ -66,6 +66,7 @@ namespace OnRailed.GameBridge.Entities
         private static MethodInfo _setMaxOverheatMethod;
         private static MethodInfo _lightAddMethod;
         private static MethodInfo _gameMgrGetInstance;
+        private static MethodInfo _gameMgrGetAssets;
         private static MethodInfo _gameMgrGetSound;
         private static MethodInfo _soundPlayAtMethod;
         private static Type _biomeEnumType;
@@ -76,6 +77,7 @@ namespace OnRailed.GameBridge.Entities
         private static MethodInfo _renderCtxGetHudMethod;
         private static MethodInfo _getFontMethod;
         private static Type _fontAlignEnumType;
+        private static bool _loggedOverlayTextFailure;
         private static long _lastTickCounter;
 
         private static readonly Dictionary<Type, FieldInfo[]> PrivateSlotFieldCache = new Dictionary<Type, FieldInfo[]>();
@@ -185,6 +187,7 @@ namespace OnRailed.GameBridge.Entities
             public bool Disposed;
             public object Behavior;
             public List<INativeSyncedSlotHolder> SyncHolders = new List<INativeSyncedSlotHolder>();
+            public Dictionary<object, ResourceId> TrackedStoredItems;
         }
 
         public static void Initialize(
@@ -290,6 +293,7 @@ namespace OnRailed.GameBridge.Entities
                 _gameMgrGetInstance = gameMgr.GetMethod("A", BindingFlags.Static | BindingFlags.Public, null, Type.EmptyTypes, null);
                 _gameMgrGetSound = gameMgr.GetMethod("g", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
                 MethodInfo getAssets = gameMgr.GetMethod("F", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                _gameMgrGetAssets = getAssets;
                 if (getAssets != null)
                 {
                     _getFontMethod = getAssets.ReturnType.GetMethod("c", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
@@ -640,6 +644,7 @@ namespace OnRailed.GameBridge.Entities
                 state.SyncHolders[i].DisposeSlot();
             }
             state.SyncHolders.Clear();
+            state.TrackedStoredItems?.Clear();
             CleanupWagonExtensionsOnDispose(instance);
         }
 
@@ -790,10 +795,19 @@ namespace OnRailed.GameBridge.Entities
             if (!SetParent(instance, nativeItem)) return false;
             OnWagonLayoutChildren(instance);
 
-            if (instance is IModdedEntityProxy proxy && EntityStates.TryGetValue(instance, out EntityBehaviorState state) && state.Behavior is WagonBehavior wb)
+            ResourceId storedId = GameItemStackWrapper.ClassifyItemId(nativeItem);
+            if (instance is IModdedEntityProxy proxy && EntityStates.TryGetValue(instance, out EntityBehaviorState state))
             {
-                try { wb.OnItemStored(GameWagonWrapper.Wrap(instance), GameItemStackWrapper.ClassifyItemId(nativeItem)); }
-                catch (Exception ex) { _logger?.Error("ModdedEntity: OnItemStored failed for '" + proxy.DefinitionId + "'.", ex); }
+                if (storedId.IsValid)
+                {
+                    if (state.TrackedStoredItems == null) state.TrackedStoredItems = new Dictionary<object, ResourceId>();
+                    state.TrackedStoredItems[nativeItem] = storedId;
+                }
+                if (state.Behavior is WagonBehavior wb)
+                {
+                    try { wb.OnItemStored(GameWagonWrapper.Wrap(instance), storedId); }
+                    catch (Exception ex) { _logger?.Error("ModdedEntity: OnItemStored failed for '" + proxy.DefinitionId + "'.", ex); }
+                }
             }
             return true;
         }
@@ -838,6 +852,10 @@ namespace OnRailed.GameBridge.Entities
         {
             if (instance == null) return;
             // Match vanilla BoxWagon (p.pQ::Ba): destroy all stored child entities when the wagon explodes/breaks.
+            if (EntityStates.TryGetValue(instance, out EntityBehaviorState state))
+            {
+                state.TrackedStoredItems?.Clear();
+            }
             ClearEntityStatusIcon(instance);
             IList children = GetChildrenList(instance);
             if (children == null || children.Count == 0) return;
@@ -858,7 +876,21 @@ namespace OnRailed.GameBridge.Entities
 
         internal static void NotifyCustomWagonItemExtracted(object instance, ResourceId itemId)
         {
-            if (instance is IModdedEntityProxy proxy && EntityStates.TryGetValue(instance, out EntityBehaviorState state) && state.Behavior is WagonBehavior wb)
+            NotifyCustomWagonItemExtracted(instance, null, itemId);
+        }
+
+        internal static void NotifyCustomWagonItemExtracted(object instance, object nativeItem, ResourceId itemId)
+        {
+            if (!(instance is IModdedEntityProxy proxy) || !EntityStates.TryGetValue(instance, out EntityBehaviorState state)) return;
+            if (nativeItem != null && state.TrackedStoredItems != null)
+            {
+                // If already removed and notified during OnWagonLayoutChildren (triggered by SetParent), avoid double-firing.
+                if (!state.TrackedStoredItems.Remove(nativeItem))
+                {
+                    return;
+                }
+            }
+            if (state.Behavior is WagonBehavior wb)
             {
                 try { wb.OnItemExtracted(GameWagonWrapper.Wrap(instance), itemId); }
                 catch (Exception ex) { _logger?.Error("ModdedEntity: OnItemExtracted failed for '" + proxy.DefinitionId + "'.", ex); }
@@ -872,11 +904,23 @@ namespace OnRailed.GameBridge.Entities
             IList children = GetChildrenList(instance);
             if (children == null) return;
 
-            // Match vanilla BoxWagon (p.pQ::H): Wood at (-0.27, 0, 0.55), Iron at (+0.27, 0, 0.55),
+            // Match vanilla BoxWagon (p.pQ::H): Wood at (baseX-0.27, baseY, baseZ), Iron at (baseX+0.27, baseY, baseZ),
+            // respecting def.ItemStackOffset (e.g. (0,0,0.55) matches BoxWagon exactly),
             // stepping Z by each item's model height (DcJ.d()) and switching animation to Idle.
-            float woodZ = 0.55f;
-            float ironZ = 0.55f;
+            float baseX = def.ItemStackOffset.X;
+            float baseY = def.ItemStackOffset.Y;
+            float woodZ = def.ItemStackOffset.Z;
+            float ironZ = def.ItemStackOffset.Z;
             float otherZ = def.ItemStackOffset.Z;
+
+            HashSet<object> presentItems = null;
+            List<KeyValuePair<object, ResourceId>> newlyTracked = null;
+            EntityBehaviorState state = null;
+            bool trackDiff = EntityStates.TryGetValue(instance, out state) && !state.Disposed;
+            if (trackDiff)
+            {
+                presentItems = new HashSet<object>();
+            }
 
             for (int i = 0; i < children.Count; i++)
             {
@@ -885,24 +929,79 @@ namespace OnRailed.GameBridge.Entities
                 ResourceId itemId = GameItemStackWrapper.ClassifyItemId(c);
                 if (!itemId.IsValid) continue;
 
+                if (presentItems != null)
+                {
+                    presentItems.Add(c);
+                    if (state.TrackedStoredItems == null || !state.TrackedStoredItems.ContainsKey(c))
+                    {
+                        if (newlyTracked == null) newlyTracked = new List<KeyValuePair<object, ResourceId>>();
+                        newlyTracked.Add(new KeyValuePair<object, ResourceId>(c, itemId));
+                    }
+                }
+
                 float stepH = GetItemModelHeight(c, 0.18f);
                 if (itemId == VanillaContentIds.Wood)
                 {
-                    SetEntityLocalPosition(c, new Float3(-0.27f, 0f, woodZ));
+                    SetEntityLocalPosition(c, new Float3(baseX - 0.27f, baseY, woodZ));
                     SetItemModelIdle(c);
                     woodZ += stepH;
                 }
                 else if (itemId == VanillaContentIds.Iron)
                 {
-                    SetEntityLocalPosition(c, new Float3(0.27f, 0f, ironZ));
+                    SetEntityLocalPosition(c, new Float3(baseX + 0.27f, baseY, ironZ));
                     SetItemModelIdle(c);
                     ironZ += stepH;
                 }
                 else
                 {
-                    SetEntityLocalPosition(c, new Float3(def.ItemStackOffset.X, def.ItemStackOffset.Y, otherZ));
+                    SetEntityLocalPosition(c, new Float3(baseX, baseY, otherZ));
                     SetItemModelIdle(c);
                     otherZ += stepH;
+                }
+            }
+
+            // Detect items removed natively (e.g., player pickup item.DCW = player -> H())
+            // and fire WagonBehavior.OnItemExtracted once per removed item.
+            if (trackDiff)
+            {
+                List<ResourceId> extractedIds = null;
+                if (state.TrackedStoredItems != null && state.TrackedStoredItems.Count > 0)
+                {
+                    List<object> removedKeys = null;
+                    foreach (KeyValuePair<object, ResourceId> kv in state.TrackedStoredItems)
+                    {
+                        if (!presentItems.Contains(kv.Key))
+                        {
+                            if (removedKeys == null) removedKeys = new List<object>();
+                            if (extractedIds == null) extractedIds = new List<ResourceId>();
+                            removedKeys.Add(kv.Key);
+                            extractedIds.Add(kv.Value);
+                        }
+                    }
+                    if (removedKeys != null)
+                    {
+                        for (int r = 0; r < removedKeys.Count; r++)
+                        {
+                            state.TrackedStoredItems.Remove(removedKeys[r]);
+                        }
+                    }
+                }
+                if (newlyTracked != null)
+                {
+                    if (state.TrackedStoredItems == null) state.TrackedStoredItems = new Dictionary<object, ResourceId>();
+                    for (int n = 0; n < newlyTracked.Count; n++)
+                    {
+                        state.TrackedStoredItems[newlyTracked[n].Key] = newlyTracked[n].Value;
+                    }
+                }
+                if (extractedIds != null && state.Behavior is WagonBehavior wb)
+                {
+                    GameWagonWrapper gw = GameWagonWrapper.Wrap(instance);
+                    for (int e = 0; e < extractedIds.Count; e++)
+                    {
+                        try { wb.OnItemExtracted(gw, extractedIds[e]); }
+                        catch (Exception ex) { _logger?.Error("ModdedEntity: OnItemExtracted failed for '" + proxy.DefinitionId + "'.", ex); }
+                    }
                 }
             }
         }
@@ -1082,21 +1181,29 @@ namespace OnRailed.GameBridge.Entities
                 catch { }
             }
 
-            if (hasText && _hudDrawTextMethod != null && _gameMgrGetInstance != null && _getFontMethod != null)
+            if (hasText && _hudDrawTextMethod != null && _gameMgrGetInstance != null && _gameMgrGetAssets != null && _getFontMethod != null)
             {
                 try
                 {
                     object mgr = _gameMgrGetInstance.Invoke(null, null);
-                    object assets = mgr != null ? mgr.GetType().GetMethod("F", BindingFlags.Instance | BindingFlags.Public)?.Invoke(mgr, null) : null;
+                    object assets = mgr != null ? _gameMgrGetAssets.Invoke(mgr, null) : null;
                     object font = assets != null ? _getFontMethod.Invoke(assets, null) : null;
                     if (font != null)
                     {
                         Vector3 pos = new Vector3(wp.X + textOffset.X, wp.Y + textOffset.Y, wp.Z + textOffset.Z);
                         var color = new Color(textColor.R, textColor.G, textColor.B, textColor.A);
-                        _hudDrawTextMethod.Invoke(hud, new object[] { text, pos, font, 0.0026f, color, Enum.ToObject(_fontAlignEnumType, 0) });
+                        // Align = 1 (hn.aUY, centered) matches vanilla Dynamite Wagon countdown rendering (p.pS::B).
+                        _hudDrawTextMethod.Invoke(hud, new object[] { text, pos, font, 0.0026f, color, Enum.ToObject(_fontAlignEnumType, 1) });
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    if (!_loggedOverlayTextFailure)
+                    {
+                        _loggedOverlayTextFailure = true;
+                        _logger?.Warn("ModdedEntity: DrawWagonOverlays floating text failed: " + ex.Message);
+                    }
+                }
             }
         }
 

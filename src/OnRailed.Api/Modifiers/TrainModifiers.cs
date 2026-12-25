@@ -257,10 +257,17 @@ namespace OnRailed.Api.Modifiers
         /// <summary>Gets the 1-indexed initial wagon level (&gt;= 1).</summary>
         public int Level { get; }
 
+        /// <summary>Initializes a new <see cref="StartingWagonEntry"/> at level 1.</summary>
+        /// <param name="wagonId">Valid vanilla or custom wagon ID.</param>
+        public StartingWagonEntry(ResourceId wagonId)
+            : this(wagonId, 1)
+        {
+        }
+
         /// <summary>Initializes a new <see cref="StartingWagonEntry"/>.</summary>
         /// <param name="wagonId">Valid vanilla or custom wagon ID.</param>
         /// <param name="level">1-indexed wagon level (&gt;= 1).</param>
-        public StartingWagonEntry(ResourceId wagonId, int level = 1)
+        public StartingWagonEntry(ResourceId wagonId, int level)
         {
             if (!wagonId.IsValid) throw new ArgumentException("wagonId must be valid.", nameof(wagonId));
             if (level < 1) throw new ArgumentOutOfRangeException(nameof(level), "level must be >= 1 (1-indexed).");
@@ -308,22 +315,36 @@ namespace OnRailed.Api.Modifiers
         /// </summary>
         int MaxCarriageCapacity { get; }
 
-        /// <summary>Appends a wagon to the tail of the starting train.</summary>
+        /// <summary>Appends a level-1 wagon to the tail of the starting train.</summary>
+        /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
+        void AppendWagon(ResourceId wagonId);
+
+        /// <summary>Appends a wagon to the tail of the starting train at the specified level.</summary>
         /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
         /// <param name="level">1-indexed initial level (&gt;= 1).</param>
-        void AppendWagon(ResourceId wagonId, int level = 1);
+        void AppendWagon(ResourceId wagonId, int level);
 
-        /// <summary>Inserts a wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
+        /// <summary>Inserts a level-1 wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
+        /// <param name="index">Insertion index in range [0, <see cref="Wagons"/>.Count].</param>
+        /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
+        void InsertWagon(int index, ResourceId wagonId);
+
+        /// <summary>Inserts a wagon at the specified 0-based index in <see cref="Wagons"/> at the specified level.</summary>
         /// <param name="index">Insertion index in range [0, <see cref="Wagons"/>.Count].</param>
         /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
         /// <param name="level">1-indexed initial level (&gt;= 1).</param>
-        void InsertWagon(int index, ResourceId wagonId, int level = 1);
+        void InsertWagon(int index, ResourceId wagonId, int level);
 
-        /// <summary>Replaces the wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
+        /// <summary>Replaces the wagon at the specified 0-based index in <see cref="Wagons"/> with a level-1 wagon.</summary>
+        /// <param name="index">Target index in range [0, <see cref="Wagons"/>.Count - 1].</param>
+        /// <param name="wagonId">Replacement vanilla or custom wagon ID.</param>
+        void ReplaceWagon(int index, ResourceId wagonId);
+
+        /// <summary>Replaces the wagon at the specified 0-based index in <see cref="Wagons"/> at the specified level.</summary>
         /// <param name="index">Target index in range [0, <see cref="Wagons"/>.Count - 1].</param>
         /// <param name="wagonId">Replacement vanilla or custom wagon ID.</param>
         /// <param name="level">1-indexed initial level (&gt;= 1).</param>
-        void ReplaceWagon(int index, ResourceId wagonId, int level = 1);
+        void ReplaceWagon(int index, ResourceId wagonId, int level);
 
         /// <summary>Removes the wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
         /// <param name="index">Index to remove.</param>

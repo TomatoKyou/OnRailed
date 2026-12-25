@@ -386,7 +386,9 @@ namespace OnRailed.Api.Content
     }
 
     /// <summary>
-    /// Hint describing how the vanilla companion bot AI should categorize a custom wagon.
+    /// Metadata hint categorizing a custom wagon's role.
+    /// Note: vanilla companion Bot AI treats all custom wagons as collision-only and does not target them
+    /// for delivery or interaction tasks; this hint is reserved for metadata and comparator ordering.
     /// </summary>
     public enum BotInteractionArchetype
     {

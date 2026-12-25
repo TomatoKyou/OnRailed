@@ -27,17 +27,15 @@ namespace OnRailed.GameBridge.Modifiers
 
         private static RuntimeSession _session;
         private static IModLogger _logger;
-        private static Type _trainSystemType;
-        private static FieldInfo _trainSystemTrainsField;
-        private static Type _tutorialModeType;
         private static Type _wagonTypeEnum;
+        private static Type _gameModeEnumType;
+        private static Dictionary<Type, string> _modeTypeToName;
         private static FieldInfo _savedCarriagesField;
         private static MethodInfo _getCarriages;
         private static MethodInfo _appendCarriage;
         private static MethodInfo _removeCarriage;
         private static MethodInfo _createWagonByType;
-        private static MethodInfo _setWagonLevel;
-        private static MethodInfo _refreshWagonLevel;
+        private static MethodInfo _fillInitialCommodities;
 
         internal static int Install(Harmony harmony, RuntimeSession session, SymbolBindingManager symbols, IModLogger logger)
         {
@@ -48,8 +46,6 @@ namespace OnRailed.GameBridge.Modifiers
             Type trainType = symbols.ResolveType(SymbolKeys.Types.TrainEntity);
             Type wagonBaseType = symbols.ResolveType(SymbolKeys.Types.WagonBase);
             _wagonTypeEnum = symbols.ResolveType(SymbolKeys.Types.WagonTypeEnum);
-            _trainSystemType = symbols.ResolveType(SymbolKeys.Types.TrainSystem);
-            _trainSystemTrainsField = symbols.ResolveField(SymbolKeys.Fields.TrainSystemTrains);
             _getCarriages = symbols.ResolveMethod(SymbolKeys.Methods.TrainEntityGetCarriages);
             _createWagonByType = symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseCreateByType);
 
@@ -59,12 +55,12 @@ namespace OnRailed.GameBridge.Modifiers
                 return 0;
             }
 
-            _tutorialModeType = trainType.Assembly.GetType("n.nO", throwOnError: false);
+            _gameModeEnumType = trainType.Assembly.GetType("GameEngine.GameMode", throwOnError: false);
+            _modeTypeToName = BuildGameModeTypeLookup(trainType.Assembly, _gameModeEnumType);
             _savedCarriagesField = trainType.GetField("CHu", BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             _appendCarriage = trainType.GetMethod("a", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { wagonBaseType }, null);
             _removeCarriage = trainType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { wagonBaseType }, null);
-            _setWagonLevel = wagonBaseType.GetMethod("c", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(int) }, null);
-            _refreshWagonLevel = wagonBaseType.GetMethod("aY", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+            _fillInitialCommodities = wagonBaseType.GetMethod("aY", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
 
             if (_appendCarriage == null || _removeCarriage == null)
             {
@@ -73,56 +69,76 @@ namespace OnRailed.GameBridge.Modifiers
             }
             if (_savedCarriagesField == null)
             {
-                logger?.Warn("StartingTrainHooks: SavedCarriages field (CHu) not resolved; Endless starting-train hook will not trigger.");
+                logger?.Warn("StartingTrainHooks: SavedCarriages field (CHu) not resolved; Sandbox saved-train check will be skipped.");
             }
-            if (_setWagonLevel == null || _refreshWagonLevel == null)
+            if (_modeTypeToName.Count == 0)
             {
-                logger?.Warn("StartingTrainHooks: Wagon level setter/refresh not fully resolved; Level > 1 entries may stay at Lv.1.");
+                logger?.Warn("StartingTrainHooks: GameEngine.GameMode lookup map is empty; Tutorial/MenuBackground filtering may be incomplete.");
             }
 
             int patched = 0;
-            MethodInfo endlessPrefix = typeof(StartingTrainHooks).GetMethod(nameof(SetupEndlessPrefix), BindingFlags.Static | BindingFlags.NonPublic);
-            MethodInfo endlessPostfix = typeof(StartingTrainHooks).GetMethod(nameof(SetupEndlessPostfix), BindingFlags.Static | BindingFlags.NonPublic);
+            MethodInfo sandboxPrefix = typeof(StartingTrainHooks).GetMethod(nameof(SetupSavedOrFreshPrefix), BindingFlags.Static | BindingFlags.NonPublic);
+            MethodInfo sandboxPostfix = typeof(StartingTrainHooks).GetMethod(nameof(SetupSavedOrFreshPostfix), BindingFlags.Static | BindingFlags.NonPublic);
             MethodInfo standardPostfix = typeof(StartingTrainHooks).GetMethod(nameof(SetupStandardPostfix), BindingFlags.Static | BindingFlags.NonPublic);
             MethodInfo presetPostfix = typeof(StartingTrainHooks).GetMethod(nameof(SetupPresetPostfix), BindingFlags.Static | BindingFlags.NonPublic);
 
-            MethodInfo setupEndless = trainType.GetMethod("aO", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
-            if (setupEndless != null)
+            MethodInfo setupSavedOrFresh = trainType.GetMethod("aO", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+            if (MethodLookup.TryPatch(
+                harmony,
+                setupSavedOrFresh,
+                prefix: new HarmonyMethod(sandboxPrefix),
+                postfix: new HarmonyMethod(sandboxPostfix),
+                logger,
+                "M5StartingTrain: TrainEntity::aO() [saved-or-fresh initial setup]"))
             {
-                harmony.Patch(setupEndless, prefix: new HarmonyMethod(endlessPrefix), postfix: new HarmonyMethod(endlessPostfix));
                 patched++;
             }
 
             MethodInfo setupStandardA = trainType.GetMethod("ao", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
-            if (setupStandardA != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                setupStandardA,
+                prefix: null,
+                postfix: new HarmonyMethod(standardPostfix),
+                logger,
+                "M5StartingTrain: TrainEntity::ao() [standard/endless/challenge/versus initial setup]"))
             {
-                harmony.Patch(setupStandardA, postfix: new HarmonyMethod(standardPostfix));
                 patched++;
             }
 
             MethodInfo setupStandardB = trainType.GetMethod("aP", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
-            if (setupStandardB != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                setupStandardB,
+                prefix: null,
+                postfix: new HarmonyMethod(standardPostfix),
+                logger,
+                "M5StartingTrain: TrainEntity::aP() [alternate initial setup]"))
             {
-                harmony.Patch(setupStandardB, postfix: new HarmonyMethod(standardPostfix));
                 patched++;
             }
 
             Type enumEnumerable = typeof(IEnumerable<>).MakeGenericType(_wagonTypeEnum);
             MethodInfo setupPreset = trainType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, new[] { enumEnumerable }, null);
-            if (setupPreset != null)
+            if (MethodLookup.TryPatch(
+                harmony,
+                setupPreset,
+                prefix: null,
+                postfix: new HarmonyMethod(presetPostfix),
+                logger,
+                "M5StartingTrain: TrainEntity::A(IEnumerable<WagonType>) [preset initial setup]"))
             {
-                harmony.Patch(setupPreset, postfix: new HarmonyMethod(presetPostfix));
                 patched++;
             }
 
             if (patched > 0)
             {
-                logger?.Info("StartingTrainHooks: Installed " + patched + " starting-train hook(s).");
+                logger?.Info("StartingTrainHooks: Installed " + patched + " starting-train hook(s) (mapped " + _modeTypeToName.Count + " GameMode types).");
             }
             return patched;
         }
 
-        private static void SetupEndlessPrefix(object __instance, out bool __state)
+        private static void SetupSavedOrFreshPrefix(object __instance, out bool __state)
         {
             __state = false;
             if (__instance == null || _savedCarriagesField == null) return;
@@ -133,30 +149,30 @@ namespace OnRailed.GameBridge.Modifiers
             }
             catch (Exception ex)
             {
-                _logger?.Warn("StartingTrainHooks: Failed reading saved carriages (CHu); skipping Endless hook. " + ex.Message);
+                _logger?.Warn("StartingTrainHooks: Failed reading saved carriages (CHu); skipping aO hook. " + ex.Message);
                 __state = false;
             }
         }
 
-        private static void SetupEndlessPostfix(object __instance, bool __state)
+        private static void SetupSavedOrFreshPostfix(object __instance, bool __state)
         {
             if (__state)
             {
-                ApplyModifiers(__instance, StartingTrainTrigger.Endless);
+                ApplyModifiers(__instance, StartingTrainTrigger.Standard, fillInitialCommoditiesOnVanilla: true);
             }
         }
 
         private static void SetupStandardPostfix(object __instance)
         {
-            ApplyModifiers(__instance, StartingTrainTrigger.Standard);
+            ApplyModifiers(__instance, StartingTrainTrigger.Standard, fillInitialCommoditiesOnVanilla: false);
         }
 
         private static void SetupPresetPostfix(object __instance)
         {
-            ApplyModifiers(__instance, StartingTrainTrigger.Preset);
+            ApplyModifiers(__instance, StartingTrainTrigger.Preset, fillInitialCommoditiesOnVanilla: false);
         }
 
-        private static void ApplyModifiers(object nativeTrain, StartingTrainTrigger trigger)
+        private static void ApplyModifiers(object nativeTrain, StartingTrainTrigger defaultTrigger, bool fillInitialCommoditiesOnVanilla)
         {
             if (nativeTrain == null || _session == null) return;
             IReadOnlyList<StartingTrainModifierEntry> modifiers = _session.Registries.Modifiers.StartingTrainModifiers;
@@ -168,17 +184,15 @@ namespace OnRailed.GameBridge.Modifiers
             // 2. Prevent duplicate execution on the same train instance.
             if (AppliedTrains.TryGetValue(nativeTrain, out _)) return;
 
-            // 3. Exclude Tutorial and background menu/credits trains.
-            object parentMode = ModdedEntityRuntimeBridge.GetParent(nativeTrain);
-            if (parentMode != null)
-            {
-                if (_tutorialModeType != null && _tutorialModeType.IsInstanceOfType(parentMode)) return;
-                if (!IsTrainRegisteredInActiveWorld(parentMode, nativeTrain)) return;
-            }
-            else if (IsCalledFromTutorial())
+            // 3. Identify the calling GameMode structurally via GameEngine.GameMode (m.mI::U())
+            //    and exclude non-gameplay modes (Tutorial, MenuBackground, DebugPlayground, None).
+            string gameModeName = DetectCallingGameModeName();
+            if (IsExcludedGameMode(gameModeName))
             {
                 return;
             }
+
+            StartingTrainTrigger trigger = RefineTriggerForGameMode(gameModeName, defaultTrigger);
 
             if (!(_getCarriages.Invoke(nativeTrain, null) is IList nativeCarriages) || nativeCarriages.Count == 0)
             {
@@ -284,13 +298,26 @@ namespace OnRailed.GameBridge.Modifiers
                         continue;
                     }
 
-                    if (spec.Level > 1 && _setWagonLevel != null)
+                    // Attach first so train context, MaxLevel overrides, and sync slots are initialized.
+                    _appendCarriage.Invoke(nativeTrain, new[] { wagon });
+
+                    // Set level via GameWagonWrapper.Level so clamping to MaxLevel, Lv.4+ extended tier sync,
+                    // and model refresh (P.PL::c -> BD) all work uniformly for vanilla and custom wagons.
+                    if (spec.Level > 1)
                     {
-                        _setWagonLevel.Invoke(wagon, new object[] { spec.Level - 1 });
-                        _refreshWagonLevel?.Invoke(wagon, null);
+                        GameWagonWrapper gw = GameWagonWrapper.Wrap(wagon);
+                        if (gw != null)
+                        {
+                            gw.Level = spec.Level;
+                        }
                     }
 
-                    _appendCarriage.Invoke(nativeTrain, new[] { wagon });
+                    // Match vanilla m.mF::aO() (fresh Sandbox setup) which fills vanilla starting wagons
+                    // with initial commodities via P.PL::aY(). Never invoke aY() on ao()/preset runs or custom proxies.
+                    if (fillInitialCommoditiesOnVanilla && !(wagon is IModdedEntityProxy) && _fillInitialCommodities != null)
+                    {
+                        _fillInitialCommodities.Invoke(wagon, null);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -299,20 +326,61 @@ namespace OnRailed.GameBridge.Modifiers
             }
         }
 
-        private static bool IsCalledFromTutorial()
+        private static Dictionary<Type, string> BuildGameModeTypeLookup(Assembly gameAsm, Type gameModeEnumType)
         {
-            if (_tutorialModeType == null) return false;
+            var map = new Dictionary<Type, string>();
+            if (gameAsm == null || gameModeEnumType == null || !gameModeEnumType.IsEnum) return map;
+
+            Type[] types;
+            try { types = gameAsm.GetTypes(); }
+            catch (ReflectionTypeLoadException ex) { types = ex.Types; }
+            if (types == null) return map;
+
+            for (int i = 0; i < types.Length; i++)
+            {
+                Type t = types[i];
+                if (t == null || t.IsAbstract || !t.IsClass) continue;
+                MethodInfo[] methods = t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int m = 0; m < methods.Length; m++)
+                {
+                    MethodInfo mi = methods[m];
+                    if (mi.ReturnType != gameModeEnumType || mi.GetParameters().Length != 0) continue;
+                    if (TryReadConstantIntReturn(mi, out int enumVal))
+                    {
+                        string name = Enum.GetName(gameModeEnumType, enumVal);
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            map[t] = name;
+                            break;
+                        }
+                    }
+                }
+            }
+            return map;
+        }
+
+        private static bool TryReadConstantIntReturn(MethodInfo method, out int value)
+        {
+            value = 0;
             try
             {
-                StackTrace st = new StackTrace(false);
-                int count = st.FrameCount;
-                for (int i = 0; i < count; i++)
+                byte[] il = method.GetMethodBody()?.GetILAsByteArray();
+                if (il == null || il.Length < 2) return false;
+                byte op = il[0];
+                if (il.Length == 2 && il[1] == 0x2A && op >= 0x16 && op <= 0x1E)
                 {
-                    Type dt = st.GetFrame(i)?.GetMethod()?.DeclaringType;
-                    if (dt != null && _tutorialModeType.IsAssignableFrom(dt))
-                    {
-                        return true;
-                    }
+                    value = op - 0x16; // ldc.i4.0 .. ldc.i4.8
+                    return true;
+                }
+                if (il.Length == 3 && op == 0x1F && il[2] == 0x2A)
+                {
+                    value = unchecked((sbyte)il[1]); // ldc.i4.s
+                    return true;
+                }
+                if (il.Length == 6 && op == 0x20 && il[5] == 0x2A)
+                {
+                    value = BitConverter.ToInt32(il, 1); // ldc.i4
+                    return true;
                 }
             }
             catch
@@ -321,45 +389,53 @@ namespace OnRailed.GameBridge.Modifiers
             return false;
         }
 
-        private static bool IsTrainRegisteredInActiveWorld(object parentMode, object train)
+        private static string DetectCallingGameModeName()
         {
-            if (_trainSystemType == null || _trainSystemTrainsField == null) return false;
-            if (_trainSystemType.IsInstanceOfType(parentMode))
+            if (_modeTypeToName == null || _modeTypeToName.Count == 0) return null;
+            try
             {
-                return ContainsTrainInSystem(parentMode, train);
-            }
-
-            Type cur = parentMode.GetType();
-            while (cur != null && cur != typeof(object))
-            {
-                FieldInfo[] fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-                for (int i = 0; i < fields.Length; i++)
+                StackTrace st = new StackTrace(false);
+                int count = st.FrameCount;
+                for (int i = 0; i < count; i++)
                 {
-                    if (_trainSystemType.IsAssignableFrom(fields[i].FieldType))
+                    Type dt = st.GetFrame(i)?.GetMethod()?.DeclaringType;
+                    while (dt != null)
                     {
-                        object world = fields[i].GetValue(parentMode);
-                        if (world != null && ContainsTrainInSystem(world, train))
+                        if (_modeTypeToName.TryGetValue(dt, out string modeName))
                         {
-                            return true;
+                            return modeName;
                         }
+                        dt = dt.DeclaringType;
                     }
                 }
-                cur = cur.BaseType;
             }
-            return false;
+            catch
+            {
+            }
+            return null;
         }
 
-        private static bool ContainsTrainInSystem(object trainSystem, object train)
+        private static bool IsExcludedGameMode(string gameModeName)
         {
-            if (trainSystem == null || _trainSystemTrainsField == null) return false;
-            if (_trainSystemTrainsField.GetValue(trainSystem) is IList trains)
+            if (string.IsNullOrEmpty(gameModeName)) return false;
+            return string.Equals(gameModeName, "Tutorial", StringComparison.Ordinal) ||
+                   string.Equals(gameModeName, "MenuBackground", StringComparison.Ordinal) ||
+                   string.Equals(gameModeName, "DebugPlayground", StringComparison.Ordinal) ||
+                   string.Equals(gameModeName, "None", StringComparison.Ordinal);
+        }
+
+        private static StartingTrainTrigger RefineTriggerForGameMode(string gameModeName, StartingTrainTrigger fallback)
+        {
+            if (string.Equals(gameModeName, "Endless", StringComparison.Ordinal) ||
+                string.Equals(gameModeName, "EndlessRouge", StringComparison.Ordinal))
             {
-                for (int i = 0; i < trains.Count; i++)
-                {
-                    if (ReferenceEquals(trains[i], train)) return true;
-                }
+                return StartingTrainTrigger.Endless;
             }
-            return false;
+            if (string.Equals(gameModeName, "Quick", StringComparison.Ordinal))
+            {
+                return StartingTrainTrigger.Preset;
+            }
+            return fallback;
         }
 
         private sealed class StartingTrainContextImpl : IStartingTrainContext
@@ -381,19 +457,34 @@ namespace OnRailed.GameBridge.Modifiers
                 MaxCarriageCapacity = maxCapacity;
             }
 
-            public void AppendWagon(ResourceId wagonId, int level = 1)
+            public void AppendWagon(ResourceId wagonId)
+            {
+                _wagons.Add(new StartingWagonEntry(wagonId));
+            }
+
+            public void AppendWagon(ResourceId wagonId, int level)
             {
                 _wagons.Add(new StartingWagonEntry(wagonId, level));
             }
 
-            public void InsertWagon(int index, ResourceId wagonId, int level = 1)
+            public void InsertWagon(int index, ResourceId wagonId)
+            {
+                InsertWagon(index, wagonId, 1);
+            }
+
+            public void InsertWagon(int index, ResourceId wagonId, int level)
             {
                 if (index < 0 || index > _wagons.Count)
                     throw new ArgumentOutOfRangeException(nameof(index));
                 _wagons.Insert(index, new StartingWagonEntry(wagonId, level));
             }
 
-            public void ReplaceWagon(int index, ResourceId wagonId, int level = 1)
+            public void ReplaceWagon(int index, ResourceId wagonId)
+            {
+                ReplaceWagon(index, wagonId, 1);
+            }
+
+            public void ReplaceWagon(int index, ResourceId wagonId, int level)
             {
                 if (index < 0 || index >= _wagons.Count)
                     throw new ArgumentOutOfRangeException(nameof(index));

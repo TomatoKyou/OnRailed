@@ -573,40 +573,50 @@ namespace OnRailed.Runtime.Assets
             return added;
         }
 
+        private static readonly string[] SoundSubdirectories = { "sounds", "audio" };
+
         private int ScanSounds(string modId, string fullModDir, string fullAssetsRoot)
         {
-            string soundsDir = Path.Combine(fullAssetsRoot, "sounds");
-            List<string> files = CollectSafeFiles(soundsDir, fullModDir);
-            if (files.Count == 0) return 0;
-
-            string dirPrefix = Path.GetFullPath(soundsDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             int added = 0;
+            var seenForMod = new HashSet<ResourceId>();
 
-            for (int i = 0; i < files.Count; i++)
+            for (int d = 0; d < SoundSubdirectories.Length; d++)
             {
-                string f = files[i];
-                string rel = f.Substring(dirPrefix.Length).Replace('\\', '/');
-                if (IsJunkFile(rel)) continue;
-                if (!rel.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) &&
-                    !rel.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                string soundsDir = Path.Combine(fullAssetsRoot, SoundSubdirectories[d]);
+                List<string> files = CollectSafeFiles(soundsDir, fullModDir);
+                if (files.Count == 0) continue;
 
-                string stem = rel.Substring(0, rel.Length - 4);
-                string pathId = NormalizeResourcePath(stem);
-                if (!ResourceId.TryParse(modId + ":" + pathId, out ResourceId resId))
-                {
-                    _logger?.Warn("Assets: Skipped sound with invalid ResourceId path '" + stem + "' in mod '" + modId + "'.");
-                    continue;
-                }
+                string dirPrefix = Path.GetFullPath(soundsDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
-                var asset = new DiscoveredSoundAsset(resId, modId, f);
-                lock (_sync)
+                for (int i = 0; i < files.Count; i++)
                 {
-                    _sounds[resId] = asset;
+                    string f = files[i];
+                    string rel = f.Substring(dirPrefix.Length).Replace('\\', '/');
+                    if (IsJunkFile(rel)) continue;
+                    if (!rel.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) &&
+                        !rel.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string stem = rel.Substring(0, rel.Length - 4);
+                    string pathId = NormalizeResourcePath(stem);
+                    if (!ResourceId.TryParse(modId + ":" + pathId, out ResourceId resId))
+                    {
+                        _logger?.Warn("Assets: Skipped sound with invalid ResourceId path '" + stem + "' in mod '" + modId + "'.");
+                        continue;
+                    }
+
+                    if (!seenForMod.Add(resId)) continue;
+
+                    var asset = new DiscoveredSoundAsset(resId, modId, f);
+                    lock (_sync)
+                    {
+                        _sounds[resId] = asset;
+                    }
+                    added++;
                 }
-                added++;
             }
 
             return added;

@@ -35,6 +35,61 @@ namespace OnRailed.GameBridge.Persistence
         private static IModLogger _logger;
         private static string _lastReplaySidecarPath;
         private static long _lastReplaySidecarTicks;
+        private static string _activeLobbySaveFullPath;
+        private static FieldInfo _lobbySaveTupleField;
+
+        internal static bool HasActiveLobbySaveSelection => !string.IsNullOrEmpty(_activeLobbySaveFullPath);
+
+        internal static void EnterFreshLobbyWorldScope()
+        {
+            if (_session == null || _session.Multiplayer.IsConnectedNonHostClient) return;
+            if (!HasActiveLobbySaveSelection)
+            {
+                _session.ClearSaveConfigOverrides();
+                _session.EnterSaveConfigScope();
+            }
+        }
+
+        internal static void ClearActiveLobbySaveSelection()
+        {
+            _activeLobbySaveFullPath = null;
+            _session?.ClearSaveConfigOverrides();
+        }
+
+        internal static void PersistActiveLobbySaveConfigs()
+        {
+            if (_session == null || string.IsNullOrEmpty(_activeLobbySaveFullPath))
+            {
+                return;
+            }
+
+            try
+            {
+                string sidecarPath = SaveSidecarMetadata.GetSidecarPath(_activeLobbySaveFullPath);
+                SaveSidecarMetadata sidecar = null;
+                if (File.Exists(sidecarPath))
+                {
+                    try { sidecar = SaveSidecarMetadata.Load(sidecarPath); } catch { sidecar = null; }
+                }
+
+                if (sidecar == null)
+                {
+                    sidecar = _session.CreateSaveSidecar();
+                }
+                else
+                {
+                    var exported = _session.ExportAllModConfigsForSave();
+                    sidecar.ModConfigs = exported.Count > 0 ? exported : null;
+                }
+
+                sidecar.SaveAtomic(sidecarPath);
+                _logger?.Info("SaveSidecar: Persisted per-save mod configs to '" + sidecarPath + "'.");
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn("SaveSidecar: Failed persisting Lobby per-save mod configs: " + ex.Message);
+            }
+        }
 
         private static readonly ConditionalWeakTable<object, VanillaTrainExtensionsSaveData> PendingExtensions =
             new ConditionalWeakTable<object, VanillaTrainExtensionsSaveData>();
@@ -150,6 +205,31 @@ namespace OnRailed.GameBridge.Persistence
                 "SaveSidecar: " + symbols.DescribeMethod(SymbolKeys.Methods.SessionLoaderLoadSave) + " [guard aborted load & restore v2 extensions]");
             if (loadSaveOk) patched++;
 
+            // 6. Lobby save slot selection (O.OH::A(string)) -> load/clear per-save mod configs immediately in Lobby
+            try
+            {
+                Type lobbyType = symbols.ResolveType(SymbolKeys.Types.Game)?.Assembly.GetType("O.OH", throwOnError: false);
+                if (lobbyType != null)
+                {
+                    _lobbySaveTupleField = lobbyType.GetField("CzO", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo lobbySelectSave = lobbyType.GetMethod("A", BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null);
+                    if (lobbySelectSave != null && MethodLookup.TryPatch(
+                        harmony,
+                        lobbySelectSave,
+                        prefix: null,
+                        postfix: new HarmonyMethod(typeof(SaveSidecarHooks), nameof(OnLobbySelectSavePostfix)),
+                        logger,
+                        "SaveSidecar: O.OH::A(string) [load/clear per-save mod configs when selecting save slot in Lobby]"))
+                    {
+                        patched++;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn("SaveSidecar: Could not hook O.OH::A(string) for lobby save selection: " + ex.Message);
+            }
+
             essentialOk = saveWriteOk &&
                           openStreamOk &&
                           loaderCtorOk &&
@@ -173,10 +253,10 @@ namespace OnRailed.GameBridge.Persistence
                 return;
             }
 
-            if (!_session.HasAnyBothMods)
+            if (!_session.HasAnyActiveMods)
             {
                 // Clean up any stale sidecar left from an earlier modded save in the same slot
-                DeleteSidecarForRelativePath(__2, "overwritten without active gameplay mods");
+                DeleteSidecarForRelativePath(__2, "overwritten without active mods");
                 return;
             }
 
@@ -277,6 +357,67 @@ namespace OnRailed.GameBridge.Persistence
             _logger?.Info("SaveSidecar: Applied replay sidecar ID table from '" + sidecarPath + "' prior to stream deserialization.");
         }
 
+        private static void OnLobbySelectSavePostfix(object __instance, string __0)
+        {
+            if (_session == null || _session.Multiplayer.IsConnectedNonHostClient)
+            {
+                return;
+            }
+
+            try
+            {
+                object saveTuple = __instance != null && _lobbySaveTupleField != null
+                    ? _lobbySaveTupleField.GetValue(__instance)
+                    : null;
+
+                if (string.IsNullOrWhiteSpace(__0) || saveTuple == null)
+                {
+                    _activeLobbySaveFullPath = null;
+                    _session.ClearSaveConfigOverrides();
+                    _session.EnterSaveConfigScope();
+                    _session.Multiplayer.BroadcastUpdatedRegistrySync();
+                    return;
+                }
+
+                string fullPath = TryResolveSafeStoragePath(__0);
+                if (fullPath == null) return;
+
+                _activeLobbySaveFullPath = fullPath;
+                string sidecarPath = SaveSidecarMetadata.GetSidecarPath(fullPath);
+                if (File.Exists(sidecarPath))
+                {
+                    try
+                    {
+                        SaveSidecarMetadata sidecar = SaveSidecarMetadata.Load(sidecarPath);
+                        if (sidecar != null && sidecar.ModConfigs != null && sidecar.ModConfigs.Count > 0)
+                        {
+                            _session.ApplySaveConfigOverrides(sidecar.ModConfigs);
+                            _logger?.Info("SaveSidecar: Loaded per-save mod configs in Lobby from '" + sidecarPath + "'.");
+                        }
+                        else
+                        {
+                            _session.EnterSaveConfigScope();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Warn("SaveSidecar: Failed reading per-save mod configs in Lobby: " + ex.Message);
+                        _session.EnterSaveConfigScope();
+                    }
+                }
+                else
+                {
+                    _session.EnterSaveConfigScope();
+                }
+
+                _session.Multiplayer.BroadcastUpdatedRegistrySync();
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn("SaveSidecar: Error in OnLobbySelectSavePostfix: " + ex.Message);
+            }
+        }
+
         private static void OnSessionLoaderCtorPostfix(object __2)
         {
             if (_session == null) return;
@@ -286,8 +427,12 @@ namespace OnRailed.GameBridge.Persistence
 
             if (__2 == null && !_session.Multiplayer.IsClientSyncCompleted)
             {
+                // Keep any Lobby world-scoped config edits active for this brand-new world so they
+                // take effect immediately and persist into *.sav.onrailed.json on first save.
+                _activeLobbySaveFullPath = null;
                 _session.IdMapping.ResetToDefaults();
                 _session.LowLevelSaveData.ResetSessionState();
+                _session.EnterSaveConfigScope();
             }
         }
 
@@ -344,8 +489,11 @@ namespace OnRailed.GameBridge.Persistence
             string sidecarPath = SaveSidecarMetadata.GetSidecarPath(fullSavePath);
             if (!File.Exists(sidecarPath))
             {
+                _activeLobbySaveFullPath = fullSavePath;
                 _session.IdMapping.ResetToDefaults();
                 _session.LowLevelSaveData.ResetSessionState();
+                _session.ClearSaveConfigOverrides();
+                _session.EnterSaveConfigScope();
                 _session.Multiplayer.BroadcastUpdatedRegistrySync();
                 return true;
             }
@@ -387,6 +535,15 @@ namespace OnRailed.GameBridge.Persistence
             }
 
             _session.ImportModCustomDataFromSave(sidecar.ModCustomData);
+            if (sidecar.ModConfigs != null && sidecar.ModConfigs.Count > 0)
+            {
+                _session.ApplySaveConfigOverrides(sidecar.ModConfigs);
+            }
+            else
+            {
+                _session.EnterSaveConfigScope();
+            }
+            _activeLobbySaveFullPath = fullSavePath;
 
             // If Host loaded a save while verified multiplayer peers are already in the room, push updated Event 181 table!
             _session.Multiplayer.BroadcastUpdatedRegistrySync();

@@ -514,6 +514,50 @@ namespace OnRailed.GameBridge.Entities
                 tb.DefineMethodOverride(mb, canAcceptItem);
             }
 
+            // Match vanilla BoxWagon (p.pQ::b(nn)): override DynamicObjectBase's CanHighlightOrDropItem (P.PL::b(nn)),
+            // delegating to base.b(item) first for upgrade bolts (It) and falling back to OnWagonCanAcceptItem.
+            Type dynBaseType = _symbols.ResolveType(SymbolKeys.Types.DynamicObjectBase);
+            if (dynBaseType != null && tb.BaseType != null)
+            {
+                MethodInfo canHighlightDrop = null;
+                MethodInfo[] wagonMethods = tb.BaseType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < wagonMethods.Length; i++)
+                {
+                    MethodInfo candidate = wagonMethods[i];
+                    if (!candidate.IsVirtual || candidate.ReturnType != typeof(bool)) continue;
+                    ParameterInfo[] cps = candidate.GetParameters();
+                    if (cps.Length != 1 || cps[0].ParameterType != dynBaseType) continue;
+                    if (canAcceptItem != null && candidate == canAcceptItem) continue;
+                    if (candidate.GetBaseDefinition().DeclaringType == dynBaseType)
+                    {
+                        canHighlightDrop = candidate;
+                        break;
+                    }
+                }
+                if (canHighlightDrop != null)
+                {
+                    MethodBuilder mb = tb.DefineMethod(
+                        canHighlightDrop.Name,
+                        MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.ReuseSlot,
+                        typeof(bool),
+                        new[] { dynBaseType });
+                    ILGenerator il = mb.GetILGenerator();
+                    Label retTrue = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Call, canHighlightDrop);
+                    il.Emit(OpCodes.Brtrue_S, retTrue);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Call, typeof(ModdedEntityRuntimeBridge).GetMethod(nameof(ModdedEntityRuntimeBridge.OnWagonCanAcceptItem)));
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(retTrue);
+                    il.Emit(OpCodes.Ldc_I4_1);
+                    il.Emit(OpCodes.Ret);
+                    tb.DefineMethodOverride(mb, canHighlightDrop);
+                }
+            }
+
             MethodInfo canAcceptComm = _symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseCanAcceptCommodity);
             if (canAcceptComm != null && canAcceptComm.IsVirtual)
             {

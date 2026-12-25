@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageType>Template</PackageType>
+    <PackageId>OnRailed.Templates</PackageId>
+    <Version>0.1.0</Version>
+    <Title>OnRailed Mod Project Templates</Title>
+    <Authors>TomatoKurui, OnRailed Contributors</Authors>
+    <Description>dotnet new project template (onrailed-mod) for creating Unrailed! mods targeting the OnRailed modding framework.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/TomatoKyou/OnRailed</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/TomatoKyou/OnRailed</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>dotnet-new;templates;unrailed;modding;onrailed</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+
+    <TargetFramework>net452</TargetFramework>
+    <IncludeContentInPack>true</IncludeContentInPack>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <ContentTargetFolders>content</ContentTargetFolders>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <NoDefaultExcludes>true</NoDefaultExcludes>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="content\**\*" Exclude="content\**\bin\**;content\**\obj\**" />
+    <Compile Remove="**\*" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

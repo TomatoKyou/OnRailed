@@ -195,6 +195,7 @@ namespace OnRailed.GameBridge
                 {
                     throw new InvalidOperationException("Essential UiDslAndConfigScreenHooks (L.Lg::D / H.Ha) failed to install.");
                 }
+                uiHookCount += LobbyAndMenuUiHooks.Install(_harmony, _session, _symbols, _logger);
 
                 var llSymbolService = new LowLevelSymbolService(_session, _symbols, _unrailedPcAssembly, _rawUnrailedPcBytes, _logger);
                 var llPatchManager = new LowLevelPatchManager(_symbols, _logger);

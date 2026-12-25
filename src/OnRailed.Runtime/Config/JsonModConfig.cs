@@ -20,9 +20,12 @@ namespace OnRailed.Runtime.Config
         private readonly IModLogger _logger;
         private readonly Dictionary<string, IConfigEntry> _entries = new Dictionary<string, IConfigEntry>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _pendingRemoteOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, JToken> _pendingSaveOverrides = new Dictionary<string, JToken>(StringComparer.Ordinal);
         private JObject _root = new JObject();
         private bool _isDirty;
         private bool _hadCorruptLoad;
+        private bool _pendingRemoteIncludeLocalOnly;
+        private bool _saveScopeActive;
 
         public string FilePath => _filePath;
 
@@ -95,7 +98,8 @@ namespace OnRailed.Runtime.Config
                 var entry = new ConfigEntry<T>(this, section, key, defaultValue, initialValue, description ?? string.Empty, syncPolicy);
                 _entries[compositeKey] = entry;
 
-                if (syncPolicy == SyncPolicy.HostEnforced && _pendingRemoteOverrides.TryGetValue(compositeKey, out string pendingRaw))
+                if ((syncPolicy == SyncPolicy.HostEnforced || _pendingRemoteIncludeLocalOnly) &&
+                    _pendingRemoteOverrides.TryGetValue(compositeKey, out string pendingRaw))
                 {
                     try
                     {
@@ -105,7 +109,22 @@ namespace OnRailed.Runtime.Config
                     }
                     catch (Exception ex)
                     {
-                        _logger?.Warn("Failed applying pending HostEnforced override for '" + section + "." + key + "': " + ex.Message);
+                        _logger?.Warn("Failed applying pending remote override for '" + section + "." + key + "': " + ex.Message);
+                    }
+                }
+
+                if (_saveScopeActive && _pendingSaveOverrides.TryGetValue(compositeKey, out JToken pendingSaveTok))
+                {
+                    try
+                    {
+                        object converted = pendingSaveTok == null || pendingSaveTok.Type == JTokenType.Null
+                            ? null
+                            : pendingSaveTok.ToObject(typeof(T));
+                        entry.SetSaveOverride(converted);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Warn("Failed applying pending save override for '" + section + "." + key + "': " + ex.Message);
                     }
                 }
 
@@ -200,12 +219,22 @@ namespace OnRailed.Runtime.Config
 
         public Dictionary<string, string> ExportHostEnforcedValues()
         {
+            return ExportValuesInternal(includeLocalOnly: false);
+        }
+
+        public Dictionary<string, string> ExportAllEffectiveValues()
+        {
+            return ExportValuesInternal(includeLocalOnly: true);
+        }
+
+        private Dictionary<string, string> ExportValuesInternal(bool includeLocalOnly)
+        {
             var exported = new Dictionary<string, string>(StringComparer.Ordinal);
             lock (_sync)
             {
                 foreach (KeyValuePair<string, IConfigEntry> kvp in _entries)
                 {
-                    if (kvp.Value.SyncPolicy != SyncPolicy.HostEnforced)
+                    if (!includeLocalOnly && kvp.Value.SyncPolicy != SyncPolicy.HostEnforced)
                     {
                         continue;
                     }
@@ -218,7 +247,155 @@ namespace OnRailed.Runtime.Config
             return exported;
         }
 
+        public Dictionary<string, Dictionary<string, JToken>> ExportForSaveSidecar()
+        {
+            var sections = new Dictionary<string, Dictionary<string, JToken>>(StringComparer.Ordinal);
+            lock (_sync)
+            {
+                foreach (IConfigEntry entry in _entries.Values)
+                {
+                    if (!sections.TryGetValue(entry.Section, out Dictionary<string, JToken> keys))
+                    {
+                        keys = new Dictionary<string, JToken>(StringComparer.Ordinal);
+                        sections[entry.Section] = keys;
+                    }
+
+                    object val = entry.BoxedValue;
+                    keys[entry.Key] = val != null ? JToken.FromObject(val) : JValue.CreateNull();
+                }
+            }
+            return sections;
+        }
+
+        public void EnterSaveScope()
+        {
+            lock (_sync)
+            {
+                _saveScopeActive = true;
+            }
+        }
+
+        public void ApplySaveOverrides(IReadOnlyDictionary<string, Dictionary<string, JToken>> saveSections)
+        {
+            var callbacks = new List<Action>();
+            lock (_sync)
+            {
+                _saveScopeActive = true;
+                _pendingSaveOverrides.Clear();
+
+                foreach (IConfigEntry entry in _entries.Values)
+                {
+                    if (entry is IConfigEntryInternal internalEntry)
+                    {
+                        Action cb = internalEntry.ClearSaveOverride();
+                        if (cb != null) callbacks.Add(cb);
+                    }
+                }
+
+                if (saveSections != null)
+                {
+                    foreach (KeyValuePair<string, Dictionary<string, JToken>> sec in saveSections)
+                    {
+                        if (string.IsNullOrEmpty(sec.Key) || sec.Value == null) continue;
+                        foreach (KeyValuePair<string, JToken> kv in sec.Value)
+                        {
+                            if (string.IsNullOrEmpty(kv.Key)) continue;
+                            string compositeKey = sec.Key + "\0" + kv.Key;
+                            if (!_entries.TryGetValue(compositeKey, out IConfigEntry entry))
+                            {
+                                if (_pendingSaveOverrides.Count < 1024)
+                                {
+                                    _pendingSaveOverrides[compositeKey] = kv.Value != null ? kv.Value.DeepClone() : JValue.CreateNull();
+                                }
+                                continue;
+                            }
+
+                            if (entry is IConfigEntryInternal internalEntry)
+                            {
+                                try
+                                {
+                                    object converted = kv.Value == null || kv.Value.Type == JTokenType.Null
+                                        ? null
+                                        : kv.Value.ToObject(entry.ValueType);
+                                    Action cb = internalEntry.SetSaveOverride(converted);
+                                    if (cb != null) callbacks.Add(cb);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger?.Warn("Failed applying per-save config override for '" + entry.Section + "." + entry.Key + "': " + ex.Message);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < callbacks.Count; i++)
+            {
+                try { callbacks[i](); }
+                catch (Exception ex) { _logger?.Warn("Config ValueChanged handler threw during ApplySaveOverrides(): " + ex.Message); }
+            }
+        }
+
+        public void ClearSaveOverrides()
+        {
+            var callbacks = new List<Action>();
+            lock (_sync)
+            {
+                _saveScopeActive = false;
+                _pendingSaveOverrides.Clear();
+                foreach (IConfigEntry entry in _entries.Values)
+                {
+                    if (entry is IConfigEntryInternal internalEntry)
+                    {
+                        Action cb = internalEntry.ClearSaveOverride();
+                        if (cb != null) callbacks.Add(cb);
+                    }
+                }
+            }
+
+            for (int i = 0; i < callbacks.Count; i++)
+            {
+                try { callbacks[i](); }
+                catch (Exception ex) { _logger?.Warn("Config ValueChanged handler threw during ClearSaveOverrides(): " + ex.Message); }
+            }
+        }
+
+        public bool TrySetValueRespectingSaveScope(IConfigEntry entry, object value)
+        {
+            if (entry == null) return false;
+            if (entry is IConfigEntryInternal internalEntry)
+            {
+                Action cb = null;
+                lock (_sync)
+                {
+                    if (_saveScopeActive)
+                    {
+                        cb = internalEntry.SetSaveOverride(value);
+                    }
+                }
+
+                if (_saveScopeActive)
+                {
+                    if (cb != null)
+                    {
+                        try { cb(); }
+                        catch (Exception ex) { _logger?.Warn("Config ValueChanged handler threw during save-scoped edit: " + ex.Message); }
+                    }
+                    return true;
+                }
+            }
+
+            entry.BoxedValue = value;
+            return true;
+        }
+
         public void ApplyRemoteHostOverrides(IReadOnlyDictionary<string, string> rawJsonOverrides)
+        {
+            ApplyRemoteHostOverrides(rawJsonOverrides, includeLocalOnly: false);
+        }
+
+        public void ApplyRemoteHostOverrides(IReadOnlyDictionary<string, string> rawJsonOverrides, bool includeLocalOnly)
         {
             if (rawJsonOverrides == null)
             {
@@ -228,6 +405,11 @@ namespace OnRailed.Runtime.Config
             var callbacks = new List<Action>();
             lock (_sync)
             {
+                if (includeLocalOnly)
+                {
+                    _pendingRemoteIncludeLocalOnly = true;
+                }
+
                 foreach (KeyValuePair<string, string> kvp in rawJsonOverrides)
                 {
                     if (string.IsNullOrEmpty(kvp.Key) || (kvp.Value != null && kvp.Value.Length > MaxRemoteJsonChars))
@@ -245,8 +427,8 @@ namespace OnRailed.Runtime.Config
                         continue;
                     }
 
-                    // Never allow remote peers to override LocalOnly entries
-                    if (entry.SyncPolicy != SyncPolicy.HostEnforced)
+                    // Respect SyncPolicy unless caller explicitly opts into host-authoritative full session sync
+                    if (!includeLocalOnly && entry.SyncPolicy != SyncPolicy.HostEnforced)
                     {
                         _logger?.Warn("Ignored remote config override for LocalOnly entry '" + entry.Section + "." + entry.Key + "'.");
                         continue;
@@ -263,7 +445,7 @@ namespace OnRailed.Runtime.Config
                         }
                         catch (Exception ex)
                         {
-                            _logger?.Warn("Failed applying HostEnforced config override for '" + entry.Section + "." + entry.Key + "': " + ex.Message);
+                            _logger?.Warn("Failed applying remote config override for '" + entry.Section + "." + entry.Key + "': " + ex.Message);
                         }
                     }
                 }
@@ -281,6 +463,7 @@ namespace OnRailed.Runtime.Config
             var callbacks = new List<Action>();
             lock (_sync)
             {
+                _pendingRemoteIncludeLocalOnly = false;
                 _pendingRemoteOverrides.Clear();
                 foreach (IConfigEntry entry in _entries.Values)
                 {
@@ -433,6 +616,8 @@ namespace OnRailed.Runtime.Config
             object LocalBoxedValue { get; }
             Action SetValueSilently(object value);
             Action ResetToDefaultSilently();
+            Action SetSaveOverride(object value);
+            Action ClearSaveOverride();
             Action SetRemoteOverride(object value);
             Action ClearRemoteOverride();
         }
@@ -441,6 +626,8 @@ namespace OnRailed.Runtime.Config
         {
             private readonly JsonModConfig _owner;
             private T _localValue;
+            private T _saveValue;
+            private bool _hasSaveOverride;
             private T _remoteValue;
             private bool _hasRemoteOverride;
 
@@ -455,13 +642,20 @@ namespace OnRailed.Runtime.Config
 
             public event EventHandler<T> ValueChanged;
 
+            private T EffectiveUnlocked()
+            {
+                if (_hasRemoteOverride) return _remoteValue;
+                if (_hasSaveOverride) return _saveValue;
+                return _localValue;
+            }
+
             public T Value
             {
                 get
                 {
                     lock (_owner._sync)
                     {
-                        return _hasRemoteOverride ? _remoteValue : _localValue;
+                        return EffectiveUnlocked();
                     }
                 }
                 set
@@ -476,7 +670,7 @@ namespace OnRailed.Runtime.Config
                         }
                         _localValue = value;
                         _owner._isDirty = true;
-                        if (!_hasRemoteOverride)
+                        if (!_hasRemoteOverride && !_hasSaveOverride)
                         {
                             handler = ValueChanged;
                             notify = handler != null;
@@ -522,9 +716,9 @@ namespace OnRailed.Runtime.Config
             public Action SetValueSilently(object value)
             {
                 T converted = ConvertToType(value);
-                T previousEffective = Value;
+                T previousEffective = EffectiveUnlocked();
                 _localValue = converted;
-                T currentEffective = Value;
+                T currentEffective = EffectiveUnlocked();
                 if (EqualityComparer<T>.Default.Equals(previousEffective, currentEffective))
                 {
                     return null;
@@ -539,10 +733,45 @@ namespace OnRailed.Runtime.Config
                 return SetValueSilently(CloneValue(DefaultValue));
             }
 
+            public Action SetSaveOverride(object value)
+            {
+                T converted = ConvertToType(value);
+                T previousEffective = EffectiveUnlocked();
+                _saveValue = converted;
+                _hasSaveOverride = true;
+                T currentEffective = EffectiveUnlocked();
+                if (EqualityComparer<T>.Default.Equals(previousEffective, currentEffective))
+                {
+                    return null;
+                }
+                EventHandler<T> handler = ValueChanged;
+                if (handler == null) return null;
+                return () => handler(this, currentEffective);
+            }
+
+            public Action ClearSaveOverride()
+            {
+                if (!_hasSaveOverride)
+                {
+                    return null;
+                }
+                T previousEffective = EffectiveUnlocked();
+                _hasSaveOverride = false;
+                _saveValue = default(T);
+                T currentEffective = EffectiveUnlocked();
+                if (EqualityComparer<T>.Default.Equals(previousEffective, currentEffective))
+                {
+                    return null;
+                }
+                EventHandler<T> handler = ValueChanged;
+                if (handler == null) return null;
+                return () => handler(this, currentEffective);
+            }
+
             public Action SetRemoteOverride(object value)
             {
                 T converted = ConvertToType(value);
-                T previousEffective = Value;
+                T previousEffective = EffectiveUnlocked();
                 _remoteValue = converted;
                 _hasRemoteOverride = true;
                 if (EqualityComparer<T>.Default.Equals(previousEffective, converted))
@@ -563,7 +792,7 @@ namespace OnRailed.Runtime.Config
                 T previousEffective = _remoteValue;
                 _hasRemoteOverride = false;
                 _remoteValue = default(T);
-                T restored = _localValue;
+                T restored = EffectiveUnlocked();
                 if (EqualityComparer<T>.Default.Equals(previousEffective, restored))
                 {
                     return null;

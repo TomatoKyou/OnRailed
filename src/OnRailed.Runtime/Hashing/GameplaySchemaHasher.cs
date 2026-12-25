@@ -185,6 +185,17 @@ namespace OnRailed.Runtime.Hashing
                 WriteWagonStatSpecs(hasher, t.Definition.StatModifiers);
             }
 
+            IReadOnlyList<StartingTrainModifierEntry> startingMods = registries.Modifiers.StartingTrainModifiers;
+            hasher.UpdateUtf8("modifiers:starting_train");
+            hasher.UpdateInt32LE(startingMods.Count);
+            for (int i = 0; i < startingMods.Count; i++)
+            {
+                StartingTrainModifierEntry e = startingMods[i];
+                hasher.UpdateUtf8(e.OwnerModId);
+                hasher.UpdateInt32LE((int)e.Priority);
+                hasher.UpdateUtf8(e.Modifier.GetType().FullName ?? e.Modifier.GetType().Name);
+            }
+
             // 2. Gameplay data JSONs (assets/data/**/*.json) for active "both" mods ONLY, sorted Ordinal by modId then normalized path
             var dataMods = new List<DiscoveredMod>();
             if (activeMods != null)

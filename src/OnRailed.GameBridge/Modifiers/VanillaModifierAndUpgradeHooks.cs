@@ -1223,13 +1223,8 @@ namespace OnRailed.GameBridge.Modifiers
 
         private static int GetBotWagonSortRank(object wagon, float fillRatio)
         {
-            if (wagon == null) return 3;
+            if (wagon == null || wagon is IModdedEntityProxy) return 3;
             bool isStorage = (_boxWagonType != null && _boxWagonType.IsInstanceOfType(wagon));
-            if (!isStorage && wagon is IModdedEntityProxy proxy && _session != null &&
-                _session.Registries.Wagons.TryGet(proxy.DefinitionId, out WagonDefinition def))
-            {
-                isStorage = def.BotHint == BotInteractionArchetype.Storage;
-            }
             if (fillRatio < 0.5f)
             {
                 if (_dynamiteWagonType != null && _dynamiteWagonType.IsInstanceOfType(wagon)) return 0;

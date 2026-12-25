@@ -12,7 +12,6 @@ using OnRailed.Api.Events;
 using OnRailed.Api.LowLevel;
 using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
-using OnRailed.Examples.HybridTrain;
 using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.LowLevel;
 using OnRailed.GameBridge.Symbols;
@@ -885,40 +884,25 @@ namespace OnRailed.NetSim.Tests
                     session = CreateSimulatedSession(tempDir, null);
                     SymbolBindingManager coreSymbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
                     var llSymbols = new LowLevelSymbolService(session, coreSymbols, unrailedPc, pcBytes, logger: null);
-                    ILowLevelSymbolResolver modResolver = llSymbols.CreateScopedResolver("hybrid_train");
+                    ILowLevelSymbolResolver modResolver = llSymbols.CreateScopedResolver("anchor_probe");
 
-                    modResolver.RegisterAnchor(new InitialTrainTailPatch.InitialTrainSymbolAnchor());
+                    modResolver.RegisterAnchor(new TestTutorialSymbolAnchor());
 
-                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeyAppendCarriage, out MethodBase appendM) &&
-                           appendM.DeclaringType.FullName == "m.mF" && appendM.Name == "a",
-                        "Expected m.mF::a(P.PL), got " + (appendM != null ? appendM.DeclaringType.FullName + "::" + appendM.Name : "<null>"));
-                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupEndless, out MethodBase endlessM) &&
-                           endlessM.DeclaringType.FullName == "m.mF" && endlessM.Name == "aO",
-                        "Expected m.mF::aO(), got " + (endlessM != null ? endlessM.DeclaringType.FullName + "::" + endlessM.Name : "<null>"));
-                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupStandardA, out MethodBase stdA) &&
-                           stdA.DeclaringType.FullName == "m.mF" && stdA.Name == "ao",
-                        "Expected m.mF::ao(), got " + (stdA != null ? stdA.DeclaringType.FullName + "::" + stdA.Name : "<null>"));
-                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupStandardB, out MethodBase stdB) &&
-                           stdB.DeclaringType.FullName == "m.mF" && stdB.Name == "aP",
-                        "Expected m.mF::aP(), got " + (stdB != null ? stdB.DeclaringType.FullName + "::" + stdB.Name : "<null>"));
-                    Assert(modResolver.TryResolveMethod(InitialTrainTailPatch.KeySetupPresetList, out MethodBase presetM) &&
-                           presetM.DeclaringType.FullName == "m.mF" && presetM.Name == "A",
-                        "Expected m.mF::A(IEnumerable<H.HH>), got " + (presetM != null ? presetM.DeclaringType.FullName + "::" + presetM.Name : "<null>"));
-                    Assert(modResolver.TryResolveField(InitialTrainTailPatch.KeySavedCarriagesField, out FieldInfo savedF) &&
-                           savedF.DeclaringType.FullName == "m.mF" && savedF.Name == "CHu",
-                        "Expected m.mF.CHu, got " + (savedF != null ? savedF.DeclaringType.FullName + "." + savedF.Name : "<null>"));
-                    Assert(modResolver.TryResolveType(InitialTrainTailPatch.KeyTutorialGameMode, out Type tutT) &&
+                    Assert(modResolver.TryResolveType(TestTutorialSymbolAnchor.KeyTutorialType, out Type tutT) &&
                            tutT.FullName == "n.nO",
                         "Expected n.nO, got " + (tutT != null ? tutT.FullName : "<null>"));
+                    Assert(modResolver.TryResolveMethod(TestTutorialSymbolAnchor.KeySetupStandard, out MethodBase setupM) &&
+                           setupM.DeclaringType.FullName == "m.mF" && setupM.Name == "ao",
+                        "Expected m.mF::ao(), got " + (setupM != null ? setupM.DeclaringType.FullName + "::" + setupM.Name : "<null>"));
 
-                    string cacheFile = Path.Combine(tempDir, "onrailed", "bindings", session.GameBuildId + ".mod.hybrid_train.json");
+                    string cacheFile = Path.Combine(tempDir, "onrailed", "bindings", session.GameBuildId + ".mod.anchor_probe.json");
                     Assert(File.Exists(cacheFile), "Mod anchor cache file must be written: " + cacheFile);
 
                     // Reload from cache without raw bytes
                     var llSymbolsCached = new LowLevelSymbolService(session, coreSymbols, unrailedPc, rawUnrailedPcBytes: null, logger: null);
-                    ILowLevelSymbolResolver cachedResolver = llSymbolsCached.CreateScopedResolver("hybrid_train");
-                    cachedResolver.RegisterAnchor(new InitialTrainTailPatch.InitialTrainSymbolAnchor());
-                    Assert(cachedResolver.TryResolveMethod(InitialTrainTailPatch.KeyAppendCarriage, out MethodBase cachedAppend) && cachedAppend.Name == "a",
+                    ILowLevelSymbolResolver cachedResolver = llSymbolsCached.CreateScopedResolver("anchor_probe");
+                    cachedResolver.RegisterAnchor(new TestTutorialSymbolAnchor());
+                    Assert(cachedResolver.TryResolveMethod(TestTutorialSymbolAnchor.KeySetupStandard, out MethodBase cachedSetup) && cachedSetup.Name == "ao",
                         "Cached custom anchor reload failed.");
                 }
                 finally
@@ -1020,6 +1004,64 @@ namespace OnRailed.NetSim.Tests
             {
                 session?.LogManager.FlushAndClose();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private sealed class TestTutorialSymbolAnchor : CustomSymbolAnchor
+        {
+            public const string KeyTutorialType = "anchor_probe.TutorialGameMode";
+            public const string KeySetupStandard = "anchor_probe.Train.SetupStandard";
+
+            public override string AnchorId => "anchor_probe.tutorial_train";
+            public override int SchemaVersion => 1;
+
+            public override void Analyze(ISymbolInspectionContext context, ISymbolAnchorOutput output)
+            {
+                IReadOnlyList<IInspectedMethod> tutHits = context.FindMethodsContainingString("there should be at least 5 initial tracks");
+                if (tutHits.Count == 0)
+                {
+                    throw new InvalidOperationException("Could not locate Tutorial mode anchor string.");
+                }
+
+                IInspectedMethod tutorialMethod = tutHits[0];
+                output.RecordType(KeyTutorialType, tutorialMethod.DeclaringTypeFullName);
+
+                for (int i = 0; i < tutorialMethod.OutgoingCalls.Count; i++)
+                {
+                    InspectedCallTarget call = tutorialMethod.OutgoingCalls[i];
+                    if (call.ParameterTypeFullNames.Count != 0 || call.ReturnTypeFullName != "System.Void") continue;
+                    if (!context.TryGetType(call.DeclaringTypeFullName, out IInspectedType candType)) continue;
+
+                    IInspectedMethod candMethod = null;
+                    for (int m = 0; m < candType.Methods.Count; m++)
+                    {
+                        IInspectedMethod candidate = candType.Methods[m];
+                        if (candidate.Name == call.MethodName && candidate.ParameterTypeFullNames.Count == 0 && candidate.ReturnTypeFullName == "System.Void")
+                        {
+                            candMethod = candidate;
+                            break;
+                        }
+                    }
+                    if (candMethod == null) continue;
+
+                    var ctors = new HashSet<string>(StringComparer.Ordinal);
+                    for (int c = 0; c < candMethod.OutgoingCalls.Count; c++)
+                    {
+                        InspectedCallTarget inner = candMethod.OutgoingCalls[c];
+                        if (inner.MethodName == ".ctor" && inner.ParameterTypeFullNames.Count == 0)
+                        {
+                            ctors.Add(inner.DeclaringTypeFullName);
+                        }
+                    }
+
+                    if (ctors.Count == 4)
+                    {
+                        output.RecordMethod(KeySetupStandard, candMethod);
+                        return;
+                    }
+                }
+
+                throw new InvalidOperationException("Could not locate Train.SetupStandard anchor method.");
             }
         }
     }

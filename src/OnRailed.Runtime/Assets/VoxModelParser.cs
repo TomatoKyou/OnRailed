@@ -274,7 +274,8 @@ namespace OnRailed.Runtime.Assets
             int sxy = sx * sy;
             byte[] grid = model.Grid;
 
-            // Center horizontally (X and MagicaVoxel Y -> XNA Z), keep bottom at Y = 0 (MagicaVoxel Z -> XNA Y)
+            // Preserve native Unrailed! Z-up coordinates (identical to MagicaVoxel):
+            // center horizontally on X and Y, keep bottom at Z = 0.
             float halfX = sx * 0.5f;
             float halfY = sy * 0.5f;
 
@@ -294,54 +295,54 @@ namespace OnRailed.Runtime.Assets
                         byte a = (byte)((packed >> 24) & 0xFF);
                         if (a == 0) a = 255;
 
-                        // Convert MagicaVoxel (vx, vy, vz[up]) -> FNA/XNA (x, y[up], z)
+                        // Native Z-up coordinates: MagicaVoxel (vx, vy, vz[up]) -> Unrailed (x, y, z[up])
                         float x0 = (vx - halfX) * scale + offsetX;
                         float x1 = (vx + 1 - halfX) * scale + offsetX;
-                        float y0 = vz * scale + offsetY;
-                        float y1 = (vz + 1) * scale + offsetY;
-                        float z0 = (vy - halfY) * scale + offsetZ;
-                        float z1 = (vy + 1 - halfY) * scale + offsetZ;
+                        float y0 = (vy - halfY) * scale + offsetY;
+                        float y1 = (vy + 1 - halfY) * scale + offsetY;
+                        float z0 = vz * scale + offsetZ;
+                        float z1 = (vz + 1) * scale + offsetZ;
 
-                        // +X face (neighbor vx+1)
+                        // +X face (neighbor vx+1): right-handed CCW -> cross(b-a, c-a) = (+1, 0, 0)
                         if (vx + 1 >= sx || grid[(vx + 1) + vy * sx + vz * sxy] == 0)
                         {
                             EmitQuad(verts, indices,
-                                x1, y0, z1, x1, y1, z1, x1, y1, z0, x1, y0, z0,
+                                x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1,
                                 1f, 0f, 0f, r, g, b, a, flipWinding);
                         }
-                        // -X face (neighbor vx-1)
+                        // -X face (neighbor vx-1): right-handed CCW -> cross(b-a, c-a) = (-1, 0, 0)
                         if (vx - 1 < 0 || grid[(vx - 1) + vy * sx + vz * sxy] == 0)
                         {
                             EmitQuad(verts, indices,
-                                x0, y0, z0, x0, y1, z0, x0, y1, z1, x0, y0, z1,
+                                x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1,
                                 -1f, 0f, 0f, r, g, b, a, flipWinding);
                         }
-                        // +Y face (top: neighbor vz+1)
-                        if (vz + 1 >= sz || grid[vx + vy * sx + (vz + 1) * sxy] == 0)
-                        {
-                            EmitQuad(verts, indices,
-                                x0, y1, z1, x0, y1, z0, x1, y1, z0, x1, y1, z1,
-                                0f, 1f, 0f, r, g, b, a, flipWinding);
-                        }
-                        // -Y face (bottom: neighbor vz-1)
-                        if (vz - 1 < 0 || grid[vx + vy * sx + (vz - 1) * sxy] == 0)
-                        {
-                            EmitQuad(verts, indices,
-                                x0, y0, z0, x0, y0, z1, x1, y0, z1, x1, y0, z0,
-                                0f, -1f, 0f, r, g, b, a, flipWinding);
-                        }
-                        // +Z face (neighbor vy+1)
+                        // +Y face (neighbor vy+1): right-handed CCW -> cross(b-a, c-a) = (0, +1, 0)
                         if (vy + 1 >= sy || grid[vx + (vy + 1) * sx + vz * sxy] == 0)
                         {
                             EmitQuad(verts, indices,
-                                x0, y0, z1, x0, y1, z1, x1, y1, z1, x1, y0, z1,
-                                0f, 0f, 1f, r, g, b, a, flipWinding);
+                                x1, y1, z0, x0, y1, z0, x0, y1, z1, x1, y1, z1,
+                                0f, 1f, 0f, r, g, b, a, flipWinding);
                         }
-                        // -Z face (neighbor vy-1)
+                        // -Y face (neighbor vy-1): right-handed CCW -> cross(b-a, c-a) = (0, -1, 0)
                         if (vy - 1 < 0 || grid[vx + (vy - 1) * sx + vz * sxy] == 0)
                         {
                             EmitQuad(verts, indices,
-                                x1, y0, z0, x1, y1, z0, x0, y1, z0, x0, y0, z0,
+                                x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
+                                0f, -1f, 0f, r, g, b, a, flipWinding);
+                        }
+                        // +Z face (top, neighbor vz+1): right-handed CCW -> cross(b-a, c-a) = (0, 0, +1)
+                        if (vz + 1 >= sz || grid[vx + vy * sx + (vz + 1) * sxy] == 0)
+                        {
+                            EmitQuad(verts, indices,
+                                x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1,
+                                0f, 0f, 1f, r, g, b, a, flipWinding);
+                        }
+                        // -Z face (bottom, neighbor vz-1): right-handed CCW -> cross(b-a, c-a) = (0, 0, -1)
+                        if (vz - 1 < 0 || grid[vx + vy * sx + (vz - 1) * sxy] == 0)
+                        {
+                            EmitQuad(verts, indices,
+                                x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0,
                                 0f, 0f, -1f, r, g, b, a, flipWinding);
                         }
                     }

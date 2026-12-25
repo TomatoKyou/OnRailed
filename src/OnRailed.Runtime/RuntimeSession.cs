@@ -73,6 +73,11 @@ namespace OnRailed.Runtime
         public bool HasAnyBothMods { get; }
         public bool ShouldIsolateSaves { get; }
         public bool RequiresMultiplayerIsolation { get; }
+        public bool HasActiveSaveConfigScope
+        {
+            get { lock (_configSync) { return _hasActiveSaveConfigScope; } }
+        }
+        private bool _hasActiveSaveConfigScope;
 
         public RuntimeSession(
             string gameRoot,
@@ -239,32 +244,21 @@ namespace OnRailed.Runtime
 
         public Dictionary<string, Dictionary<string, string>> ExportAllHostEnforcedConfigs()
         {
-            var bothModIds = new HashSet<string>(StringComparer.Ordinal);
-            IReadOnlyList<ModMetadata> initMods = _initializedModMetadata;
-            for (int i = 0; i < initMods.Count; i++)
-            {
-                if (initMods[i].Environment == ModEnvironment.Both)
-                {
-                    bothModIds.Add(initMods[i].Id);
-                }
-            }
-
+            // Follow-host multiplayer policy: Host exports ALL active config entries for shared mods
+            // (including entries declared LocalOnly) so non-host clients mirror the Host's exact settings.
             var snapshot = new List<KeyValuePair<string, JsonModConfig>>();
             lock (_configSync)
             {
                 foreach (KeyValuePair<string, JsonModConfig> kvp in _modConfigs)
                 {
-                    if (bothModIds.Contains(kvp.Key))
-                    {
-                        snapshot.Add(kvp);
-                    }
+                    snapshot.Add(kvp);
                 }
             }
 
             var all = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
             for (int i = 0; i < snapshot.Count; i++)
             {
-                Dictionary<string, string> exported = snapshot[i].Value.ExportHostEnforcedValues();
+                Dictionary<string, string> exported = snapshot[i].Value.ExportAllEffectiveValues();
                 if (exported.Count > 0)
                 {
                     all[snapshot[i].Key] = exported;
@@ -291,7 +285,7 @@ namespace OnRailed.Runtime
 
             for (int i = 0; i < pairs.Count; i++)
             {
-                pairs[i].Key.ApplyRemoteHostOverrides(pairs[i].Value);
+                pairs[i].Key.ApplyRemoteHostOverrides(pairs[i].Value, includeLocalOnly: true);
             }
         }
 
@@ -306,6 +300,82 @@ namespace OnRailed.Runtime
             for (int i = 0; i < cfgs.Count; i++)
             {
                 cfgs[i].ClearRemoteHostOverrides();
+            }
+        }
+
+        public Dictionary<string, Dictionary<string, Dictionary<string, Newtonsoft.Json.Linq.JToken>>> ExportAllModConfigsForSave()
+        {
+            var snapshot = new List<KeyValuePair<string, JsonModConfig>>();
+            lock (_configSync)
+            {
+                foreach (KeyValuePair<string, JsonModConfig> kvp in _modConfigs)
+                {
+                    snapshot.Add(kvp);
+                }
+            }
+
+            var result = new Dictionary<string, Dictionary<string, Dictionary<string, Newtonsoft.Json.Linq.JToken>>>(StringComparer.Ordinal);
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                Dictionary<string, Dictionary<string, Newtonsoft.Json.Linq.JToken>> sections = snapshot[i].Value.ExportForSaveSidecar();
+                if (sections.Count > 0)
+                {
+                    result[snapshot[i].Key] = sections;
+                }
+            }
+            return result;
+        }
+
+        public void ApplySaveConfigOverrides(Dictionary<string, Dictionary<string, Dictionary<string, Newtonsoft.Json.Linq.JToken>>> saveModConfigs)
+        {
+            var snapshot = new List<KeyValuePair<string, JsonModConfig>>();
+            lock (_configSync)
+            {
+                _hasActiveSaveConfigScope = true;
+                foreach (KeyValuePair<string, JsonModConfig> kvp in _modConfigs)
+                {
+                    snapshot.Add(kvp);
+                }
+            }
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                Dictionary<string, Dictionary<string, Newtonsoft.Json.Linq.JToken>> modSections = null;
+                if (saveModConfigs != null)
+                {
+                    saveModConfigs.TryGetValue(snapshot[i].Key, out modSections);
+                }
+                snapshot[i].Value.ApplySaveOverrides(modSections);
+            }
+        }
+
+        public void EnterSaveConfigScope()
+        {
+            List<JsonModConfig> cfgs;
+            lock (_configSync)
+            {
+                _hasActiveSaveConfigScope = true;
+                cfgs = new List<JsonModConfig>(_modConfigs.Values);
+            }
+
+            for (int i = 0; i < cfgs.Count; i++)
+            {
+                cfgs[i].EnterSaveScope();
+            }
+        }
+
+        public void ClearSaveConfigOverrides()
+        {
+            List<JsonModConfig> cfgs;
+            lock (_configSync)
+            {
+                _hasActiveSaveConfigScope = false;
+                cfgs = new List<JsonModConfig>(_modConfigs.Values);
+            }
+
+            for (int i = 0; i < cfgs.Count; i++)
+            {
+                cfgs[i].ClearSaveOverrides();
             }
         }
 
@@ -344,7 +414,8 @@ namespace OnRailed.Runtime
                 entityIds,
                 biomeIds,
                 extensions,
-                customData);
+                customData,
+                ExportAllModConfigsForSave());
         }
 
         public List<VanillaCarriageExtensionWireEntry> ExportVanillaTrainExtensionsForWire()

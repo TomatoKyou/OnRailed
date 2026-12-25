@@ -364,11 +364,23 @@ namespace OnRailed.Runtime.Localization
         {
             RegisterTranslation("en", "onrailed:mods_settings", "Mods");
             RegisterTranslation("en", "onrailed:no_mod_configs", "No configurable mods loaded.");
-            RegisterTranslation("en", "onrailed:host_enforced_badge", "[Host]");
+            RegisterTranslation("en", "onrailed:lobby_mod_settings", "Mod Settings");
+            RegisterTranslation("en", "onrailed:lobby_shared_mods_header", "Active Mods");
+            RegisterTranslation("en", "onrailed:ui_readonly_host_banner", "Using Host's settings (View only)");
+            RegisterTranslation("en", "onrailed:ui_save_scoped_banner", "Settings for this world");
+            RegisterTranslation("en", "onrailed:ui_default_scoped_banner", "Default settings (for new worlds)");
+            RegisterTranslation("en", "onrailed:ui_default_prefix", "Default");
+            RegisterTranslation("en", "onrailed:ui_readonly_hint", "View only");
 
             RegisterTranslation("ja", "onrailed:mods_settings", "Mod設定");
-            RegisterTranslation("ja", "onrailed:no_mod_configs", "設定可能なModは読み込まれていません。");
-            RegisterTranslation("ja", "onrailed:host_enforced_badge", "[ホスト管理]");
+            RegisterTranslation("ja", "onrailed:no_mod_configs", "設定できるModはありません。");
+            RegisterTranslation("ja", "onrailed:lobby_mod_settings", "MOD設定");
+            RegisterTranslation("ja", "onrailed:lobby_shared_mods_header", "導入MOD");
+            RegisterTranslation("ja", "onrailed:ui_readonly_host_banner", "ホストの設定が適用されています (閲覧専用)");
+            RegisterTranslation("ja", "onrailed:ui_save_scoped_banner", "このワールド専用の設定");
+            RegisterTranslation("ja", "onrailed:ui_default_scoped_banner", "デフォルト設定 (新しいワールドに適用)");
+            RegisterTranslation("ja", "onrailed:ui_default_prefix", "標準");
+            RegisterTranslation("ja", "onrailed:ui_readonly_hint", "閲覧専用");
         }
     }
 }

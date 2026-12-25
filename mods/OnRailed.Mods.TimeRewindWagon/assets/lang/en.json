@@ -1,0 +1,20 @@
+{
+  "time_rewind_wagon.rubiks_wagon.name": "Time Rewind Wagon",
+  "time_rewind_wagon.rubiks_wagon.desc": "Dash into the wagon to arm it for 5s, then interact to speed-solve the Rubik's Cube in 2s and rewind the last 60 seconds.",
+  "time_rewind_wagon:config.Audio.se_volume": "SE Volume",
+  "time_rewind_wagon:config.Audio.se_volume.desc": "Volume of the time rewind sound effects",
+  "time_rewind_wagon:config.Gameplay.add_to_starting_train": "Add To Starting Train",
+  "time_rewind_wagon:config.Gameplay.add_to_starting_train.desc": "Attach the Time Rewind Wagon to the starting train",
+  "time_rewind_wagon:config.Gameplay.pause_simulation_during_solving": "Pause During Cube Solve",
+  "time_rewind_wagon:config.Gameplay.pause_simulation_during_solving.desc": "Pause train movement while the cube is solving",
+  "time_rewind_wagon:config.Gameplay.rewind_history_seconds": "Rewind History (sec)",
+  "time_rewind_wagon:config.Gameplay.rewind_history_seconds.desc": "How many seconds of gameplay to rewind",
+  "time_rewind_wagon:config.Gameplay.armed_window_seconds": "Armed Window (sec)",
+  "time_rewind_wagon:config.Gameplay.armed_window_seconds.desc": "Seconds you can activate the wagon after dashing into it",
+  "time_rewind_wagon:config.Gameplay.cooldown_seconds": "Cooldown Duration (sec)",
+  "time_rewind_wagon:config.Gameplay.cooldown_seconds.desc": "Cooldown time before the wagon can be used again",
+  "time_rewind_wagon:config.Gameplay.cooldown_boost_seconds_per_material": "Material Boost Duration (sec)",
+  "time_rewind_wagon:config.Gameplay.cooldown_boost_seconds_per_material.desc": "Extra cooldown boost time per Wood or Iron added",
+  "time_rewind_wagon:config.Gameplay.cooldown_boost_multiplier": "Material Boost Multiplier",
+  "time_rewind_wagon:config.Gameplay.cooldown_boost_multiplier.desc": "Cooldown speed multiplier while boosted by materials"
+}

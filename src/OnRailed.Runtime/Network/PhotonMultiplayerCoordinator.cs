@@ -57,6 +57,22 @@ namespace OnRailed.Runtime.Network
             get { lock (_sync) { return _clientSyncCompleted; } }
         }
 
+        public bool IsConnectedNonHostClient
+        {
+            get
+            {
+                IPhotonTransportAdapter transport;
+                bool synced;
+                lock (_sync)
+                {
+                    transport = _transport;
+                    synced = _clientSyncCompleted;
+                }
+                if (synced) return true;
+                return transport != null && transport.IsConnected && !transport.IsHost;
+            }
+        }
+
         public int HostPeerId
         {
             get { lock (_sync) { return _hostPeerId; } }

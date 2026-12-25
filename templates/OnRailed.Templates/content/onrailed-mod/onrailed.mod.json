@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "my_onrailed_mod",
+  "version": "0.1.0",
+  "name": "MyOnRailedMod",
+  "description": "An OnRailed mod for Unrailed!.",
+  "authors": ["ModAuthor"],
+  "license": "MIT",
+  "environment": "MOD_ENVIRONMENT_VALUE",
+  "usesLowLevelApi": USES_LOW_LEVEL_VALUE,
+  "entrypoints": {
+    "main": [
+      "MyOnRailedMod.MyOnRailedModEntrypoint, MyOnRailedMod.dll"
+    ]
+  },
+  "depends": {
+    "onrailed": ">=0.1.0 <1.0.0",
+    "unrailed": ">=13338815"
+  }
+}

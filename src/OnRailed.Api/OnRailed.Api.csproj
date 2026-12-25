@@ -2,9 +2,23 @@
   <PropertyGroup>
     <AssemblyName>OnRailed.Api</AssemblyName>
     <RootNamespace>OnRailed.Api</RootNamespace>
+    <PackageId>OnRailed.Api</PackageId>
     <Version>0.1.0</Version>
     <AssemblyVersion>0.1.0.0</AssemblyVersion>
     <FileVersion>0.1.0.0</FileVersion>
+    <Authors>TomatoKurui, OnRailed Contributors</Authors>
+    <Description>Public modding API SDK for Unrailed! powered by the OnRailed framework.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/TomatoKyou/OnRailed</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/TomatoKyou/OnRailed</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>unrailed;modding;sdk;onrailed;fna</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>

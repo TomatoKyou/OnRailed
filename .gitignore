@@ -6,5 +6,7 @@ obj/
 *.nupkg
 *.snupkg
 TestResults/
+dist/
+backups/
 *.tmp
 *.bak
