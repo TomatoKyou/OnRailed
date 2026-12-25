@@ -834,7 +834,7 @@ namespace OnRailed.GameBridge.Entities
             {
                 try
                 {
-                    return Convert.ToBoolean(_tryInsertItem.Invoke(_native, new object[] { nativeItem, true }));
+                    return Convert.ToBoolean(_tryInsertItem.Invoke(_native, new object[] { nativeItem, false }));
                 }
                 catch { return false; }
             }
