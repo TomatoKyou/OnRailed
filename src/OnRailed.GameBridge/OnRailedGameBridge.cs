@@ -158,6 +158,7 @@ namespace OnRailed.GameBridge
                 {
                     throw new InvalidOperationException("Essential VanillaModifierAndUpgradeHooks (M5 modifiers/upgrades/shop/modules) failed to install.");
                 }
+                m5HookCount += StartingTrainHooks.Install(_harmony, _session, _symbols, _logger);
 
                 int photonSyncCount = GamePhotonTransportBridge.Install(_harmony, _session, _symbols, _logger, out bool photonSyncOk);
                 if (!photonSyncOk)

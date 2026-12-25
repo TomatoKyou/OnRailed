@@ -461,6 +461,36 @@ namespace OnRailed.GameBridge.Entities
             }
         }
 
+        internal static bool TryResourceIdToWagonByte(ResourceId wagonId, out byte hh)
+        {
+            hh = 0;
+            if (!wagonId.IsValid) return false;
+            ResourceId norm = VanillaContentIds.NormalizeWagonId(wagonId);
+            if (_session?.IdMapping != null && _session.IdMapping.TryGetVirtualWagonByte(norm, out byte virtualByte))
+            {
+                hh = virtualByte;
+                return true;
+            }
+            if (norm == VanillaContentIds.CraftingWagon) { hh = 0; return true; }
+            if (norm == VanillaContentIds.DynamiteWagon) { hh = 1; return true; }
+            if (norm == VanillaContentIds.TankWagon) { hh = 2; return true; }
+            if (norm == VanillaContentIds.GhostWagon) { hh = 3; return true; }
+            if (norm == VanillaContentIds.SuperchargerWagon) { hh = 4; return true; }
+            if (norm == VanillaContentIds.SeedWagon) { hh = 5; return true; }
+            if (norm == VanillaContentIds.CompassWagon) { hh = 6; return true; }
+            if (norm == VanillaContentIds.LightWagon) { hh = 7; return true; }
+            if (norm == VanillaContentIds.StorageWagon) { hh = 9; return true; }
+            if (norm == VanillaContentIds.MilkWagon) { hh = 10; return true; }
+            if (norm == VanillaContentIds.TransformerWagon) { hh = 12; return true; }
+            if (norm == VanillaContentIds.BrakeWagon) { hh = 15; return true; }
+            if (norm == VanillaContentIds.VersusCannonWagon) { hh = 16; return true; }
+            if (norm == VanillaContentIds.CollectorWagon) { hh = 17; return true; }
+            if (norm == VanillaContentIds.MinerWagon) { hh = 18; return true; }
+            if (norm == VanillaContentIds.SlotWagon) { hh = 19; return true; }
+            if (norm == VanillaContentIds.BucketBuffWagon) { hh = 20; return true; }
+            return false;
+        }
+
         protected GameWagonWrapper(object native)
         {
             _native = native;

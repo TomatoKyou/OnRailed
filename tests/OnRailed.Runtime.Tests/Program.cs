@@ -71,6 +71,7 @@ namespace OnRailed.Runtime.Tests
             Run("LocalizationManager BCP-47/Unrailed locale sync & ModAssetCatalog scan", TestLocalizationAndAssetCatalog);
             Run("ModConfigUiGenerator native Settings.ui JSON DSL generation", TestModConfigUiGenerator);
             Run("VanillaTrainModifierStore 5-stage pipeline, conflict warn & BoxWagon alias", TestModifierPipeline);
+            Run("StartingTrainModifier registration, priority order, validation & rollback", TestStartingTrainModifiers);
             Run("M5 immediate validation, Freeze, client rejection & rollback", TestM5ImmediateValidation);
             Run("DefineSynced<T> auto-probing, 14-prop cap & virtual HH byte allocation", TestSyncedProbeAndVirtualBytes);
             Run("GameplaySchemaHasher sensitivity to modifiers, Lv.4+ tiers & modules", TestGameplaySchemaHasherM5);
@@ -1283,6 +1284,62 @@ namespace OnRailed.Runtime.Tests
         }
 
         private sealed class DummyShopModifier : ShopOfferModifier { }
+
+        private sealed class DummyStartingTrainModifier : StartingTrainModifier
+        {
+            public readonly string Tag;
+            public DummyStartingTrainModifier(string tag) { Tag = tag; }
+            public override void OnBuildStartingTrain(IStartingTrainContext context) { }
+        }
+
+        private static void TestStartingTrainModifiers()
+        {
+            // StartingWagonEntry normalization & validation
+            var normalized = new StartingWagonEntry(VanillaContentIds.BoxWagon, 2);
+            Assert(normalized.WagonId == VanillaContentIds.StorageWagon && normalized.Level == 2,
+                "StartingWagonEntry must normalize box_wagon to storage_wagon.");
+            AssertThrows<ArgumentOutOfRangeException>(() => new StartingWagonEntry(VanillaContentIds.CraftingWagon, 0),
+                "StartingWagonEntry Level < 1 must throw.");
+
+            var container = new ModRegistryContainer();
+            var clientMod = container.CreateScopedRegistries("ui_only", ModEnvironment.Client);
+            var modZ = container.CreateScopedRegistries("mod_z", ModEnvironment.Both);
+            var modA = container.CreateScopedRegistries("mod_a", ModEnvironment.Both);
+
+            AssertThrows<InvalidOperationException>(() =>
+                clientMod.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("c")),
+                "Client mod must be rejected from RegisterStartingTrainModifier.");
+            AssertThrows<ArgumentNullException>(() =>
+                modA.Modifiers.RegisterStartingTrainModifier(null),
+                "Null StartingTrainModifier must throw.");
+            AssertThrows<ArgumentException>(() =>
+                modA.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("m"), EventPriority.Monitor),
+                "Monitor priority must be rejected for RegisterStartingTrainModifier.");
+
+            // Register in reverse order to verify deterministic priority -> OwnerModId -> Sequence sort
+            modZ.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("z_norm"), EventPriority.Normal);
+            modA.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("a_norm_1"), EventPriority.Normal);
+            modA.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("a_norm_2"), EventPriority.Normal);
+            modZ.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("z_high"), EventPriority.High);
+
+            // Rollback test for a temporary mod before Freeze
+            var tempMod = container.CreateScopedRegistries("mod_temp", ModEnvironment.Both);
+            tempMod.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("temp"), EventPriority.Highest);
+            container.UnregisterAllForMod("mod_temp");
+
+            container.Freeze();
+
+            AssertThrows<InvalidOperationException>(() =>
+                modA.Modifiers.RegisterStartingTrainModifier(new DummyStartingTrainModifier("late")),
+                "Post-Freeze RegisterStartingTrainModifier must throw.");
+
+            var list = container.Modifiers.StartingTrainModifiers;
+            Assert(list.Count == 4, "Expected 4 starting train modifiers after rollback, got " + list.Count);
+            Assert(((DummyStartingTrainModifier)list[0].Modifier).Tag == "z_high", "Expected High priority first.");
+            Assert(((DummyStartingTrainModifier)list[1].Modifier).Tag == "a_norm_1", "Expected mod_a seq 1 second.");
+            Assert(((DummyStartingTrainModifier)list[2].Modifier).Tag == "a_norm_2", "Expected mod_a seq 2 third.");
+            Assert(((DummyStartingTrainModifier)list[3].Modifier).Tag == "z_norm", "Expected mod_z Normal last.");
+        }
 
         private static void TestModifierPipeline()
         {

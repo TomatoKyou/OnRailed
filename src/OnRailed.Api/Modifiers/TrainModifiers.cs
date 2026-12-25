@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using OnRailed.Api.Content;
 
 namespace OnRailed.Api.Modifiers
 {
@@ -214,5 +216,139 @@ namespace OnRailed.Api.Modifiers
             ModifierOp operation,
             float value,
             Events.EventPriority priority);
+
+        /// <summary>
+        /// Registers a starting-train composition modifier at <see cref="Events.EventPriority.Normal"/> priority.
+        /// Must be called during <see cref="IModEntrypoint.OnInitialize"/> by a <see cref="ModEnvironment.Both"/> mod.
+        /// </summary>
+        /// <param name="modifier">Non-null modifier instance.</param>
+        void RegisterStartingTrainModifier(StartingTrainModifier modifier);
+
+        /// <summary>
+        /// Registers a starting-train composition modifier with an explicit ordering priority.
+        /// Must be called during <see cref="IModEntrypoint.OnInitialize"/> by a <see cref="ModEnvironment.Both"/> mod.
+        /// </summary>
+        /// <param name="modifier">Non-null modifier instance.</param>
+        /// <param name="priority">Ordering priority (cannot be <see cref="Events.EventPriority.Monitor"/>).</param>
+        void RegisterStartingTrainModifier(StartingTrainModifier modifier, Events.EventPriority priority);
+    }
+
+    /// <summary>
+    /// Identifies which native initial-train setup path invoked <see cref="StartingTrainModifier.OnBuildStartingTrain"/>.
+    /// </summary>
+    public enum StartingTrainTrigger
+    {
+        /// <summary>Standard / quick / sandbox initial train setup (locomotive + tank + storage + crafter).</summary>
+        Standard = 0,
+        /// <summary>Fresh Endless mode run with no saved carriage composition.</summary>
+        Endless = 1,
+        /// <summary>Preset carriage list setup (e.g., challenge or preset start).</summary>
+        Preset = 2
+    }
+
+    /// <summary>
+    /// Immutable entry describing a single non-locomotive wagon in a starting train composition.
+    /// </summary>
+    public readonly struct StartingWagonEntry : IEquatable<StartingWagonEntry>
+    {
+        /// <summary>Gets the canonical vanilla or custom wagon resource ID.</summary>
+        public ResourceId WagonId { get; }
+
+        /// <summary>Gets the 1-indexed initial wagon level (&gt;= 1).</summary>
+        public int Level { get; }
+
+        /// <summary>Initializes a new <see cref="StartingWagonEntry"/>.</summary>
+        /// <param name="wagonId">Valid vanilla or custom wagon ID.</param>
+        /// <param name="level">1-indexed wagon level (&gt;= 1).</param>
+        public StartingWagonEntry(ResourceId wagonId, int level = 1)
+        {
+            if (!wagonId.IsValid) throw new ArgumentException("wagonId must be valid.", nameof(wagonId));
+            if (level < 1) throw new ArgumentOutOfRangeException(nameof(level), "level must be >= 1 (1-indexed).");
+            WagonId = VanillaContentIds.NormalizeWagonId(wagonId);
+            Level = level;
+        }
+
+        /// <inheritdoc />
+        public bool Equals(StartingWagonEntry other) => WagonId == other.WagonId && Level == other.Level;
+
+        /// <inheritdoc />
+        public override bool Equals(object obj) => obj is StartingWagonEntry other && Equals(other);
+
+        /// <inheritdoc />
+        public override int GetHashCode()
+        {
+            unchecked { return (WagonId.GetHashCode() * 397) ^ Level; }
+        }
+    }
+
+    /// <summary>
+    /// Mutable context passed to <see cref="StartingTrainModifier.OnBuildStartingTrain"/> on the host
+    /// when a new run's initial train is assembled (excluding Tutorial and background menu trains).
+    /// </summary>
+    /// <remarks>
+    /// Adding wagons beyond the starting station's initial rail length leaves trailing wagons off-rail
+    /// until the train advances forward (vanilla behavior). Respecting <see cref="MaxCarriageCapacity"/>
+    /// is left to mod authors' discretion.
+    /// </remarks>
+    public interface IStartingTrainContext
+    {
+        /// <summary>Gets which setup path triggered this starting train build.</summary>
+        StartingTrainTrigger Trigger { get; }
+
+        /// <summary>Gets the train instance being assembled.</summary>
+        ITrain Train { get; }
+
+        /// <summary>
+        /// Gets the current ordered list of non-locomotive starting wagons (index 0 is directly behind the locomotive).
+        /// </summary>
+        IReadOnlyList<StartingWagonEntry> Wagons { get; }
+
+        /// <summary>
+        /// Gets the locomotive's maximum carriage capacity (including the locomotive itself), or 0 if unavailable.
+        /// </summary>
+        int MaxCarriageCapacity { get; }
+
+        /// <summary>Appends a wagon to the tail of the starting train.</summary>
+        /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
+        /// <param name="level">1-indexed initial level (&gt;= 1).</param>
+        void AppendWagon(ResourceId wagonId, int level = 1);
+
+        /// <summary>Inserts a wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
+        /// <param name="index">Insertion index in range [0, <see cref="Wagons"/>.Count].</param>
+        /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
+        /// <param name="level">1-indexed initial level (&gt;= 1).</param>
+        void InsertWagon(int index, ResourceId wagonId, int level = 1);
+
+        /// <summary>Replaces the wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
+        /// <param name="index">Target index in range [0, <see cref="Wagons"/>.Count - 1].</param>
+        /// <param name="wagonId">Replacement vanilla or custom wagon ID.</param>
+        /// <param name="level">1-indexed initial level (&gt;= 1).</param>
+        void ReplaceWagon(int index, ResourceId wagonId, int level = 1);
+
+        /// <summary>Removes the wagon at the specified 0-based index in <see cref="Wagons"/>.</summary>
+        /// <param name="index">Index to remove.</param>
+        /// <returns><c>true</c> if removed; <c>false</c> if out of range.</returns>
+        bool RemoveWagonAt(int index);
+
+        /// <summary>Removes all starting wagons matching <paramref name="wagonId"/>.</summary>
+        /// <param name="wagonId">Canonical vanilla or custom wagon ID.</param>
+        /// <returns>Number of removed wagons.</returns>
+        int RemoveWagons(ResourceId wagonId);
+
+        /// <summary>Removes all non-locomotive wagons from the starting composition.</summary>
+        void ClearWagons();
+    }
+
+    /// <summary>
+    /// Base class for modifying the initial wagon composition of newly created trains on the host.
+    /// Subclass this abstract class and register it via <see cref="IVanillaTrainModifierRegistry.RegisterStartingTrainModifier(StartingTrainModifier)"/>.
+    /// </summary>
+    public abstract class StartingTrainModifier
+    {
+        /// <summary>
+        /// Called on the host immediately after a new run's initial train is assembled.
+        /// </summary>
+        /// <param name="context">Mutable starting wagon composition context.</param>
+        public virtual void OnBuildStartingTrain(IStartingTrainContext context) { }
     }
 }

@@ -89,6 +89,22 @@ namespace OnRailed.Runtime.Modifiers
         }
     }
 
+    public sealed class StartingTrainModifierEntry
+    {
+        public string OwnerModId { get; }
+        public StartingTrainModifier Modifier { get; }
+        public EventPriority Priority { get; }
+        public long Sequence { get; }
+
+        public StartingTrainModifierEntry(string ownerModId, StartingTrainModifier modifier, EventPriority priority, long sequence)
+        {
+            OwnerModId = ownerModId;
+            Modifier = modifier;
+            Priority = priority;
+            Sequence = sequence;
+        }
+    }
+
     /// <summary>
     /// Thread-safe store and deterministic 5-stage synthesis pipeline for static vanilla/custom
     /// locomotive and wagon parameter modifiers (Design Section 5.4.1).
@@ -99,9 +115,11 @@ namespace OnRailed.Runtime.Modifiers
         private readonly IModLogger _logger;
         private readonly List<LocomotiveModifierRule> _locoRules = new List<LocomotiveModifierRule>();
         private readonly List<WagonModifierRule> _wagonRules = new List<WagonModifierRule>();
+        private readonly List<StartingTrainModifierEntry> _startingTrainModifiers = new List<StartingTrainModifierEntry>();
         private readonly HashSet<string> _loggedOverrideConflicts = new HashSet<string>(StringComparer.Ordinal);
         private IReadOnlyList<LocomotiveModifierRule> _frozenLocoRules;
         private IReadOnlyList<WagonModifierRule> _frozenWagonRules;
+        private IReadOnlyList<StartingTrainModifierEntry> _frozenStartingTrainModifiers;
         private long _nextSequence;
         private volatile bool _isFrozen;
 
@@ -132,6 +150,18 @@ namespace OnRailed.Runtime.Modifiers
                 lock (_sync)
                 {
                     return new ReadOnlyCollection<WagonModifierRule>(SortedWagonRulesUnsafe());
+                }
+            }
+        }
+
+        public IReadOnlyList<StartingTrainModifierEntry> StartingTrainModifiers
+        {
+            get
+            {
+                if (_isFrozen && _frozenStartingTrainModifiers != null) return _frozenStartingTrainModifiers;
+                lock (_sync)
+                {
+                    return new ReadOnlyCollection<StartingTrainModifierEntry>(SortedStartingTrainModifiersUnsafe());
                 }
             }
         }
@@ -189,6 +219,28 @@ namespace OnRailed.Runtime.Modifiers
             }
         }
 
+        public void RegisterStartingTrainModifier(
+            string ownerModId,
+            ModEnvironment modEnv,
+            StartingTrainModifier modifier,
+            EventPriority priority)
+        {
+            if (string.IsNullOrWhiteSpace(ownerModId))
+                throw new ArgumentException("ownerModId must be non-empty.", nameof(ownerModId));
+            if (modEnv != ModEnvironment.Both)
+                throw new InvalidOperationException("StartingTrainModifier registrations require ModEnvironment.Both (gameplay-affecting).");
+            if (modifier == null)
+                throw new ArgumentNullException(nameof(modifier));
+            if (!Enum.IsDefined(typeof(EventPriority), priority) || priority == EventPriority.Monitor)
+                throw new ArgumentOutOfRangeException(nameof(priority), "Priority must be a valid mutating EventPriority (Monitor is not allowed).");
+
+            lock (_sync)
+            {
+                EnsureNotFrozen();
+                _startingTrainModifiers.Add(new StartingTrainModifierEntry(ownerModId, modifier, priority, ++_nextSequence));
+            }
+        }
+
         public void UnregisterAllForMod(string modId)
         {
             if (string.IsNullOrEmpty(modId)) return;
@@ -197,6 +249,7 @@ namespace OnRailed.Runtime.Modifiers
                 if (_isFrozen) return;
                 _locoRules.RemoveAll(r => string.Equals(r.OwnerModId, modId, StringComparison.Ordinal));
                 _wagonRules.RemoveAll(r => string.Equals(r.OwnerModId, modId, StringComparison.Ordinal));
+                _startingTrainModifiers.RemoveAll(r => string.Equals(r.OwnerModId, modId, StringComparison.Ordinal));
             }
         }
 
@@ -207,10 +260,15 @@ namespace OnRailed.Runtime.Modifiers
                 if (_isFrozen) return;
                 List<LocomotiveModifierRule> sortedLoco = SortedLocoRulesUnsafe();
                 List<WagonModifierRule> sortedWagon = SortedWagonRulesUnsafe();
+                List<StartingTrainModifierEntry> sortedStart = SortedStartingTrainModifiersUnsafe();
                 _frozenLocoRules = new ReadOnlyCollection<LocomotiveModifierRule>(sortedLoco);
                 _frozenWagonRules = new ReadOnlyCollection<WagonModifierRule>(sortedWagon);
+                _frozenStartingTrainModifiers = new ReadOnlyCollection<StartingTrainModifierEntry>(sortedStart);
                 _isFrozen = true;
-                _logger?.Info("Modifiers frozen (locomotiveRules=" + sortedLoco.Count + ", wagonRules=" + sortedWagon.Count + ").");
+                _logger?.Info(
+                    "Modifiers frozen (locomotiveRules=" + sortedLoco.Count +
+                    ", wagonRules=" + sortedWagon.Count +
+                    ", startingTrainModifiers=" + sortedStart.Count + ").");
             }
         }
 
@@ -541,6 +599,19 @@ namespace OnRailed.Runtime.Modifiers
             return copy;
         }
 
+        private List<StartingTrainModifierEntry> SortedStartingTrainModifiersUnsafe()
+        {
+            var copy = new List<StartingTrainModifierEntry>(_startingTrainModifiers);
+            copy.Sort((a, b) =>
+            {
+                int p = ((int)a.Priority).CompareTo((int)b.Priority);
+                if (p != 0) return p;
+                int m = string.CompareOrdinal(a.OwnerModId, b.OwnerModId);
+                return m != 0 ? m : a.Sequence.CompareTo(b.Sequence);
+            });
+            return copy;
+        }
+
         private readonly struct OverrideCandidate
         {
             public byte SourceTier { get; }
@@ -588,6 +659,12 @@ namespace OnRailed.Runtime.Modifiers
 
             public void RegisterWagonModifierAtLevel(ResourceId targetWagonId, int level, WagonStat stat, ModifierOp operation, float value, EventPriority priority)
                 => _store.RegisterWagonModifier(_modId, _modEnv, targetWagonId, level, stat, operation, value, priority);
+
+            public void RegisterStartingTrainModifier(StartingTrainModifier modifier)
+                => _store.RegisterStartingTrainModifier(_modId, _modEnv, modifier, EventPriority.Normal);
+
+            public void RegisterStartingTrainModifier(StartingTrainModifier modifier, EventPriority priority)
+                => _store.RegisterStartingTrainModifier(_modId, _modEnv, modifier, priority);
         }
     }
 }
