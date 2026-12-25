@@ -83,7 +83,7 @@ namespace OnRailed.GameBridge.Entities
             set { ModdedEntityRuntimeBridge.SetEntityVelocity(_native, value); }
         }
 
-        public bool IsHeldOrStored => ModdedEntityRuntimeBridge.HasParent(_native);
+        public bool IsHeldOrStored => !GameWorldContextWrapper.IsDroppedOnGround(_native);
         public bool IsAlive => !ModdedEntityRuntimeBridge.IsEntityDisposed(_native);
 
         public GameWorldEntityWrapper(object native, WorldEntityKind kind, ResourceId defId)
@@ -119,7 +119,9 @@ namespace OnRailed.GameBridge.Entities
         private static MethodInfo _dropInWorldMethod;
         private static MethodInfo _placeRailMethod;
         private static MethodInfo _queryNearestEntityMethod;
+        private static MethodInfo _queryTileObjectsMethod;
         private static Type _dynamicBaseType;
+        private static Type _groundContainerType;
         private static Type _tileGridCoordType;
         private static ConstructorInfo _tileGridCoordCtor;
         private static FieldInfo _coordXField;
@@ -135,6 +137,10 @@ namespace OnRailed.GameBridge.Entities
         private static Type _commodityType;
         private static ConstructorInfo _commodityCtor;
         private static Type _commodityEnumType;
+        private static PropertyInfo _canPickUpProp;
+        private static PropertyInfo _railTrainProp;
+        private static PropertyInfo _railIsPlacedProp;
+        private static PropertyInfo _railLockedProp;
         private static Type _dynamiteType;
         private static ConstructorInfo _dynamiteCtor;
         private static Type _bucketType;
@@ -174,6 +180,7 @@ namespace OnRailed.GameBridge.Entities
 
             _trainSystemType = symbols.ResolveType(SymbolKeys.Types.TrainSystem);
             _dynamicBaseType = symbols.ResolveType(SymbolKeys.Types.DynamicObjectBase);
+            _groundContainerType = _dynamicBaseType?.Assembly.GetType("N.NW", throwOnError: false);
             _trainsField = symbols.ResolveField(SymbolKeys.Fields.TrainSystemTrains);
             _tileGridCoordType = symbols.ResolveType(SymbolKeys.Types.TileGridCoord);
             _waterTileType = symbols.ResolveType(SymbolKeys.Types.WaterTileCell);
@@ -181,6 +188,16 @@ namespace OnRailed.GameBridge.Entities
             _bridgeCtor = symbols.ResolveConstructor(SymbolKeys.Methods.BridgeEntityCtor);
             _railType = symbols.ResolveType(SymbolKeys.Types.RailTrack);
             _railCtor = symbols.ResolveConstructor(SymbolKeys.Methods.RailTrackCtor);
+            if (_dynamicBaseType != null)
+            {
+                _canPickUpProp = _dynamicBaseType.GetProperty("DcY", BindingFlags.Instance | BindingFlags.Public);
+            }
+            if (_railType != null)
+            {
+                _railTrainProp = _railType.GetProperty("DcW", BindingFlags.Instance | BindingFlags.Public);
+                _railIsPlacedProp = _railType.GetProperty("Dcx", BindingFlags.Instance | BindingFlags.Public);
+                _railLockedProp = _railType.GetProperty("DDa", BindingFlags.Instance | BindingFlags.Public);
+            }
             _commodityType = symbols.ResolveType(SymbolKeys.Types.CommodityItem);
             _commodityCtor = symbols.ResolveConstructor(SymbolKeys.Methods.CommodityItemCtor);
             _commodityEnumType = symbols.ResolveType(SymbolKeys.Types.CommodityTypeEnum);
@@ -227,6 +244,7 @@ namespace OnRailed.GameBridge.Entities
                     }
                     Type funcType = typeof(Func<,>).MakeGenericType(_dynamicBaseType, typeof(bool));
                     _queryNearestEntityMethod = _trainSystemType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Vector3), funcType, typeof(float) }, null);
+                    _queryTileObjectsMethod = _trainSystemType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Vector3), typeof(int), funcType }, null);
                 }
                 Type trainType = symbols.ResolveType(SymbolKeys.Types.TrainEntity);
                 if (_railType != null && trainType != null)
@@ -587,12 +605,22 @@ namespace OnRailed.GameBridge.Entities
                 if (obj == null) return false;
                 if (_treeType != null && _treeType.IsInstanceOfType(obj) && _treeHitMethod != null)
                 {
-                    for (int i = 0; i < hitAmount; i++) _treeHitMethod.Invoke(obj, null);
+                    if (_treeDepletedProp != null && SafeBool(_treeDepletedProp.GetValue(obj, null))) return false;
+                    for (int i = 0; i < hitAmount; i++)
+                    {
+                        _treeHitMethod.Invoke(obj, null);
+                        if (_treeDepletedProp != null && SafeBool(_treeDepletedProp.GetValue(obj, null))) break;
+                    }
                     return true;
                 }
                 if (_rockType != null && _rockType.IsInstanceOfType(obj) && _rockHitMethod != null)
                 {
-                    for (int i = 0; i < hitAmount; i++) _rockHitMethod.Invoke(obj, null);
+                    if (_rockDepletedProp != null && SafeBool(_rockDepletedProp.GetValue(obj, null))) return false;
+                    for (int i = 0; i < hitAmount; i++)
+                    {
+                        _rockHitMethod.Invoke(obj, null);
+                        if (_rockDepletedProp != null && SafeBool(_rockDepletedProp.GetValue(obj, null))) break;
+                    }
                     return true;
                 }
             }
@@ -609,6 +637,7 @@ namespace OnRailed.GameBridge.Entities
                 if (obj == null) return false;
                 if (_treeType != null && _treeType.IsInstanceOfType(obj))
                 {
+                    if (_treeDepletedProp != null && SafeBool(_treeDepletedProp.GetValue(obj, null))) return false;
                     // PS.BI() already spawns wood natively when called; avoid double-drops
                     if (spawnDrop) _treeBreakMethod?.Invoke(obj, null);
                     else ModdedEntityRuntimeBridge.DestroyEntity(obj, true);
@@ -616,6 +645,7 @@ namespace OnRailed.GameBridge.Entities
                 }
                 if (_rockType != null && _rockType.IsInstanceOfType(obj))
                 {
+                    if (_rockDepletedProp != null && SafeBool(_rockDepletedProp.GetValue(obj, null))) return false;
                     // PO.D(bool spawnDrop) already spawns iron when spawnDrop == true; avoid double-drops
                     _rockBreakMethod?.Invoke(obj, new object[] { spawnDrop });
                     return true;
@@ -670,6 +700,8 @@ namespace OnRailed.GameBridge.Entities
         public bool TryPlaceBridge(TileCoord coord)
         {
             if (_trainSystem == null || _bridgeCtor == null || _placeOnTileMethod == null) return false;
+            ITileInfo tile = GetTile(coord);
+            if (tile.Kind != TileKind.Water || tile.HasBridge || tile.HasRail) return false;
             try
             {
                 object bridge = _bridgeCtor.Invoke(new object[] { true });
@@ -730,26 +762,59 @@ namespace OnRailed.GameBridge.Entities
 
         public IReadOnlyList<IWorldEntity> QueryEntitiesInRadius(Float3 center, float radius)
         {
-            return QueryEntitiesFiltered(center, radius, null);
+            return QueryEntitiesFiltered(center, radius, scanPhysicsActors: true, scanTileObjects: true, filter: null);
+        }
+
+        internal static bool IsDroppedOnGround(object native)
+        {
+            if (native == null) return false;
+            object parent = ModdedEntityRuntimeBridge.GetParent(native);
+            bool onGround = parent == null || (_groundContainerType != null && _groundContainerType.IsInstanceOfType(parent));
+            if (!onGround) return false;
+
+            // Never treat placed/connected/station rails (o.or and subclasses like PQ) as loose dropped items.
+            if (_railType != null && _railType.IsInstanceOfType(native))
+            {
+                if (native.GetType() != _railType) return false;
+                try
+                {
+                    if (_railTrainProp != null && _railTrainProp.GetValue(native, null) != null) return false;
+                    if (_railIsPlacedProp != null && Convert.ToBoolean(_railIsPlacedProp.GetValue(native, null))) return false;
+                    if (_railLockedProp != null && Convert.ToBoolean(_railLockedProp.GetValue(native, null))) return false;
+                }
+                catch { return false; }
+            }
+
+            // Respect native CanPickUp (DcY) so placed tracks, lit dynamite, or locked objects are excluded.
+            if (_canPickUpProp != null)
+            {
+                try
+                {
+                    if (!Convert.ToBoolean(_canPickUpProp.GetValue(native, null))) return false;
+                }
+                catch { return false; }
+            }
+
+            return true;
         }
 
         public IReadOnlyList<IWorldEntity> QueryDroppedItemsInRadius(Float3 center, float radius)
         {
             HashSet<object> excluded = CollectHeldOrStoredNativeItems();
-            return QueryEntitiesFiltered(center, radius, (kind, native) =>
+            return QueryEntitiesFiltered(center, radius, scanPhysicsActors: false, scanTileObjects: true, (kind, native) =>
                 kind == WorldEntityKind.DroppedItem &&
-                !ModdedEntityRuntimeBridge.HasParent(native) &&
+                IsDroppedOnGround(native) &&
                 !excluded.Contains(native));
         }
 
         public IReadOnlyList<IWorldEntity> QueryAnimalsInRadius(Float3 center, float radius)
         {
-            return QueryEntitiesFiltered(center, radius, (kind, _) => kind == WorldEntityKind.Animal);
+            return QueryEntitiesFiltered(center, radius, scanPhysicsActors: true, scanTileObjects: false, (kind, _) => kind == WorldEntityKind.Animal);
         }
 
         public IReadOnlyList<IWorldEntity> QueryEnemiesInRadius(Float3 center, float radius)
         {
-            return QueryEntitiesFiltered(center, radius, (kind, _) => kind == WorldEntityKind.Enemy);
+            return QueryEntitiesFiltered(center, radius, scanPhysicsActors: true, scanTileObjects: false, (kind, _) => kind == WorldEntityKind.Enemy);
         }
 
         public IReadOnlyList<IPlayer> QueryPlayersInRadius(Float3 center, float radius)
@@ -770,13 +835,15 @@ namespace OnRailed.GameBridge.Entities
             return new ReadOnlyCollection<IPlayer>(results);
         }
 
-        private IReadOnlyList<IWorldEntity> QueryEntitiesFiltered(Float3 center, float radius, Func<WorldEntityKind, object, bool> filter)
+        private IReadOnlyList<IWorldEntity> QueryEntitiesFiltered(Float3 center, float radius, bool scanPhysicsActors, bool scanTileObjects, Func<WorldEntityKind, object, bool> filter)
         {
             if (float.IsNaN(radius) || float.IsInfinity(radius) || radius < 0f)
                 throw new ArgumentOutOfRangeException(nameof(radius));
 
             var results = new List<IWorldEntity>();
-            if (_trainSystem == null || _queryNearestEntityMethod == null || _dynamicBaseType == null)
+            bool canPhysics = scanPhysicsActors && _queryNearestEntityMethod != null;
+            bool canTiles = scanTileObjects && _queryTileObjectsMethod != null;
+            if (_trainSystem == null || (!canPhysics && !canTiles) || _dynamicBaseType == null)
             {
                 return new ReadOnlyCollection<IWorldEntity>(results);
             }
@@ -807,7 +874,16 @@ namespace OnRailed.GameBridge.Entities
                 MethodInfo visitMethod = visitorType.GetMethod("Visit");
                 Type funcType = typeof(Func<,>).MakeGenericType(_dynamicBaseType, typeof(bool));
                 Delegate del = Delegate.CreateDelegate(funcType, visitor, visitMethod);
-                _queryNearestEntityMethod.Invoke(_trainSystem, new object[] { new Vector3(center.X, center.Y, center.Z), del, radius });
+                Vector3 centerVec = new Vector3(center.X, center.Y, center.Z);
+                if (canPhysics)
+                {
+                    _queryNearestEntityMethod.Invoke(_trainSystem, new object[] { centerVec, del, radius });
+                }
+                if (canTiles)
+                {
+                    int tileRadius = Math.Max(1, (int)Math.Ceiling(radius));
+                    _queryTileObjectsMethod.Invoke(_trainSystem, new object[] { centerVec, tileRadius, del });
+                }
                 GC.KeepAlive(helper);
             }
             catch { }
@@ -937,8 +1013,12 @@ namespace OnRailed.GameBridge.Entities
             for (int i = 0; i < entities.Count; i++)
             {
                 IWorldEntity ent = entities[i];
-                if (ent.IsHeldOrStored || ent.Kind == WorldEntityKind.Wagon || ent.Kind == WorldEntityKind.Player) continue;
-                if (ent is GameWorldEntityWrapper gew && excluded.Contains(gew.NativeEntity)) continue;
+                if (ent.IsHeldOrStored || ent.Kind == WorldEntityKind.Wagon || ent.Kind == WorldEntityKind.Player || ent.Kind == WorldEntityKind.Other) continue;
+                if (ent is GameWorldEntityWrapper gew)
+                {
+                    if (excluded.Contains(gew.NativeEntity)) continue;
+                    if (ent.Kind == WorldEntityKind.DroppedItem && !IsDroppedOnGround(gew.NativeEntity)) continue;
+                }
                 Float3 pos = ent.WorldPosition;
                 float dx = targetCenter.X - pos.X;
                 float dy = targetCenter.Y - pos.Y;

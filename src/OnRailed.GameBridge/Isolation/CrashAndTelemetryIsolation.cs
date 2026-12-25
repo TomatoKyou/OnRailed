@@ -65,6 +65,31 @@ namespace OnRailed.GameBridge.Isolation
                 patched++;
             }
 
+            // 3b. Guard K.KI::A(object, FirstChanceExceptionEventArgs) so Unrailed's stack-frame formatter (K.Ki)
+            // cannot throw an unhandled exception inside FirstChanceException and trigger CLR 0x80131506.
+            if (unhandled != null && unhandled.DeclaringType != null)
+            {
+                foreach (MethodInfo m in unhandled.DeclaringType.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 2 && ps[0].ParameterType == typeof(object) &&
+                        ps[1].ParameterType == typeof(System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs))
+                    {
+                        try
+                        {
+                            harmony.Patch(m, finalizer: new HarmonyMethod(typeof(CrashAndTelemetryIsolation), nameof(SwallowFirstChanceLoggerExceptionFinalizer)));
+                            logger?.Info("Patched: CrashGuard: " + m.DeclaringType.FullName + "::" + m.Name + "(object, FirstChanceExceptionEventArgs) [guard CLR 0x80131506]");
+                            patched++;
+                        }
+                        catch (Exception ex)
+                        {
+                            logger?.Warn("CrashGuard: Failed to patch FirstChanceException guard: " + ex.Message);
+                        }
+                        break;
+                    }
+                }
+            }
+
             // 4. Suppress /statEvent analytics telemetry
             MethodInfo statEvent = symbols.ResolveMethod(SymbolKeys.Methods.TelemetrySendStatEvent);
             if (MethodLookup.TryPatch(
@@ -137,6 +162,11 @@ namespace OnRailed.GameBridge.Isolation
             catch
             {
             }
+        }
+
+        private static Exception SwallowFirstChanceLoggerExceptionFinalizer(Exception __exception)
+        {
+            return null;
         }
 
         private static bool BlockStatEventPrefix(string __0)

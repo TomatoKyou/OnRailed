@@ -51,6 +51,9 @@ namespace OnRailed.GameBridge.Entities
         private static FieldInfo _isDisposedField;
         private static PropertyInfo _isDisposedProp;
         private static FieldInfo _modelField;
+        private static MethodInfo _modelHeightMethod;
+        private static MethodInfo _modelSetAnimMethod;
+        private static object _animIdleValue;
         private static FieldInfo _solidFieldOi;
         private static PropertyInfo _solidPropOi;
         private static FieldInfo _statusIconsField;
@@ -178,6 +181,7 @@ namespace OnRailed.GameBridge.Entities
         {
             public bool SyncInitialized;
             public bool SpawnNotified;
+            public bool PendingAttached;
             public bool Disposed;
             public object Behavior;
             public List<INativeSyncedSlotHolder> SyncHolders = new List<INativeSyncedSlotHolder>();
@@ -203,6 +207,21 @@ namespace OnRailed.GameBridge.Entities
             _syncedFactoryType = symbols.ResolveType(SymbolKeys.Types.SyncedPropFactory);
             _syncedRateEnumType = symbols.ResolveType(SymbolKeys.Types.SyncedRateEnum);
             _modelField = symbols.ResolveField(SymbolKeys.Fields.DynamicObjectModel);
+            if (_modelField != null && _modelField.FieldType != null)
+            {
+                _modelHeightMethod = _modelField.FieldType.GetMethod("d", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                foreach (MethodInfo m in _modelField.FieldType.GetMethods(BindingFlags.Instance | BindingFlags.Public))
+                {
+                    if (m.Name != "A" || m.ReturnType != typeof(void)) continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType.IsEnum && ps[0].ParameterType.Name == "Type")
+                    {
+                        _modelSetAnimMethod = m;
+                        try { _animIdleValue = Enum.ToObject(ps[0].ParameterType, 0); } catch { }
+                        break;
+                    }
+                }
+            }
             _dynamicBiomeField = symbols.ResolveField(SymbolKeys.Fields.DynamicObjectBiome);
             _biomeEnumType = symbols.ResolveType(SymbolKeys.Types.BiomeEnum);
             _addChildMethod = symbols.ResolveMethod(SymbolKeys.Methods.EntityBaseAddChild);
@@ -505,6 +524,22 @@ namespace OnRailed.GameBridge.Entities
                     for (int i = 0; i < ordered.Count; i++) slotArray.SetValue(ordered[i], i);
                     proxy.SetModdedSyncSlots(slotArray);
                 }
+
+                // Vanilla m.mF::A(int, PL) invokes P_1.Bc() (OnAttached) before A((jF)P_1) (F() / InitSynced).
+                // Flush any deferred attach notification now that Behavior is initialized.
+                if (state.PendingAttached && state.Behavior is WagonBehavior attachedWb)
+                {
+                    state.PendingAttached = false;
+                    try
+                    {
+                        GameWagonWrapper gw = GameWagonWrapper.Wrap(instance);
+                        attachedWb.OnAttached(gw, gw.Train);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Error("ModdedEntity: Deferred WagonBehavior.OnAttached failed for '" + proxy.DefinitionId + "'.", ex);
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -642,7 +677,13 @@ namespace OnRailed.GameBridge.Entities
 
         public static void OnWagonAttached(object instance)
         {
-            if (!(instance is IModdedEntityProxy proxy) || !EntityStates.TryGetValue(instance, out EntityBehaviorState state)) return;
+            if (!(instance is IModdedEntityProxy proxy)) return;
+            EntityBehaviorState state = EntityStates.GetValue(instance, _ => new EntityBehaviorState());
+            if (!state.SyncInitialized)
+            {
+                state.PendingAttached = true;
+                return;
+            }
             if (!(state.Behavior is WagonBehavior wb)) return;
             try
             {
@@ -726,6 +767,7 @@ namespace OnRailed.GameBridge.Entities
             if (!(instance is IModdedEntityProxy proxy) || _session == null) return false;
             if (!_session.Registries.Wagons.TryGet(proxy.DefinitionId, out WagonDefinition def)) return false;
             GameWagonWrapper gw = GameWagonWrapper.Wrap(instance);
+            if (gw.IsBurning || gw.IsDestroyed) return false;
             int cap = (int)Math.Round(gw.EvaluateStat(WagonStat.StorageCapacity, def.StorageCapacity));
             if (gw.GetStoredItemCount() >= cap) return false;
 
@@ -758,20 +800,60 @@ namespace OnRailed.GameBridge.Entities
 
         public static object OnWagonExtractItemAt(object instance, Vector3 worldPos)
         {
+            // Native n.nn::c(Vector3) (e.g. p.pQ::c) is a read-only peek queried every frame
+            // for hover/targeting and pickup selection; callers (P.PK) reparent the returned item
+            // themselves (item.DCW = player), which triggers H() -> OnWagonLayoutChildren automatically.
+            if (instance == null) return null;
+            GameWagonWrapper gw = GameWagonWrapper.Wrap(instance);
+            if (gw.IsBurning || gw.IsDestroyed) return null;
+
             IList children = GetChildrenList(instance);
             if (children == null || children.Count == 0) return null;
+
+            // Match vanilla BoxWagon (p.pQ::c): select the stored item closest to worldPos on XY.
+            // Iterating from top to bottom with strict `<` keeps the top item of the closest stack.
+            object best = null;
+            float bestDistSq = float.PositiveInfinity;
             for (int i = children.Count - 1; i >= 0; i--)
             {
                 object c = children[i];
                 if (c == null) continue;
                 ResourceId itemId = GameItemStackWrapper.ClassifyItemId(c);
                 if (!itemId.IsValid) continue;
-                SetParent(null, c);
-                OnWagonLayoutChildren(instance);
-                NotifyCustomWagonItemExtracted(instance, itemId);
-                return c;
+
+                Float3 pos = GetEntityWorldPosition(c);
+                float dx = pos.X - worldPos.X;
+                float dy = pos.Y - worldPos.Y;
+                float distSq = dx * dx + dy * dy;
+                if (distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    best = c;
+                }
             }
-            return null;
+            return best;
+        }
+
+        public static void OnWagonExploded(object instance)
+        {
+            if (instance == null) return;
+            // Match vanilla BoxWagon (p.pQ::Ba): destroy all stored child entities when the wagon explodes/breaks.
+            ClearEntityStatusIcon(instance);
+            IList children = GetChildrenList(instance);
+            if (children == null || children.Count == 0) return;
+
+            var snapshot = new object[children.Count];
+            for (int i = 0; i < children.Count; i++)
+            {
+                snapshot[i] = children[i];
+            }
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                if (snapshot[i] != null)
+                {
+                    DestroyEntity(snapshot[i], false);
+                }
+            }
         }
 
         internal static void NotifyCustomWagonItemExtracted(object instance, ResourceId itemId)
@@ -789,14 +871,67 @@ namespace OnRailed.GameBridge.Entities
             if (!_session.Registries.Wagons.TryGet(proxy.DefinitionId, out WagonDefinition def)) return;
             IList children = GetChildrenList(instance);
             if (children == null) return;
-            int stackIdx = 0;
+
+            // Match vanilla BoxWagon (p.pQ::H): Wood at (-0.27, 0, 0.55), Iron at (+0.27, 0, 0.55),
+            // stepping Z by each item's model height (DcJ.d()) and switching animation to Idle.
+            float woodZ = 0.55f;
+            float ironZ = 0.55f;
+            float otherZ = def.ItemStackOffset.Z;
+
             for (int i = 0; i < children.Count; i++)
             {
                 object c = children[i];
-                if (c == null || !GameItemStackWrapper.ClassifyItemId(c).IsValid) continue;
-                SetEntityLocalPosition(c, new Float3(def.ItemStackOffset.X, def.ItemStackOffset.Y, def.ItemStackOffset.Z + stackIdx * 0.18f));
-                stackIdx++;
+                if (c == null) continue;
+                ResourceId itemId = GameItemStackWrapper.ClassifyItemId(c);
+                if (!itemId.IsValid) continue;
+
+                float stepH = GetItemModelHeight(c, 0.18f);
+                if (itemId == VanillaContentIds.Wood)
+                {
+                    SetEntityLocalPosition(c, new Float3(-0.27f, 0f, woodZ));
+                    SetItemModelIdle(c);
+                    woodZ += stepH;
+                }
+                else if (itemId == VanillaContentIds.Iron)
+                {
+                    SetEntityLocalPosition(c, new Float3(0.27f, 0f, ironZ));
+                    SetItemModelIdle(c);
+                    ironZ += stepH;
+                }
+                else
+                {
+                    SetEntityLocalPosition(c, new Float3(def.ItemStackOffset.X, def.ItemStackOffset.Y, otherZ));
+                    SetItemModelIdle(c);
+                    otherZ += stepH;
+                }
             }
+        }
+
+        private static float GetItemModelHeight(object nativeItem, float fallback)
+        {
+            if (nativeItem == null || _modelField == null || _modelHeightMethod == null) return fallback;
+            try
+            {
+                object model = _modelField.GetValue(nativeItem);
+                if (model == null) return fallback;
+                float h = Convert.ToSingle(_modelHeightMethod.Invoke(model, null));
+                return h > 0.01f ? h : fallback;
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        private static void SetItemModelIdle(object nativeItem)
+        {
+            if (nativeItem == null || _modelField == null || _modelSetAnimMethod == null || _animIdleValue == null) return;
+            try
+            {
+                object model = _modelField.GetValue(nativeItem);
+                if (model != null) _modelSetAnimMethod.Invoke(model, new[] { _animIdleValue });
+            }
+            catch { }
         }
 
         public static void OnWagonRenderModel(object instance, Matrix baseMatrix, Matrix worldMatrix, object renderCtx, int renderFlagsRaw)

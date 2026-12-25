@@ -66,6 +66,10 @@ namespace OnRailed.GameBridge.Modifiers
         private static ConstructorInfo _shopUpgradeOfferCtor;
         private static MethodInfo _lightAddMethod;
         private static FieldInfo _renderCtxGrField;
+        private static FieldInfo _botSortFloatField;
+        private static FieldInfo _botSortWagonField;
+        private static Type _boxWagonType;
+        private static Type _dynamiteWagonType;
 
         private static readonly List<VanillaCarriageExtensionWireEntry> PendingDeltaBatch =
             new List<VanillaCarriageExtensionWireEntry>();
@@ -550,6 +554,69 @@ namespace OnRailed.GameBridge.Modifiers
                     harmony.Patch(render, prefix: new HarmonyMethod(clampPrefix), finalizer: new HarmonyMethod(clampFinalizer));
                     logger?.Info("Patched M5Guard: " + wt.FullName + " Lv.4+ visual clamp [Finalizer]");
                     count++;
+                }
+            }
+
+            // Vanilla Bot AI wagon-sort comparator (j.jk::A(mv<float, PL>, mv<float, PL>)) violates strict weak ordering
+            // (never returns 0 when equal), causing ArraySortHelper.DepthLimitedQuickSort IndexOutOfRangeException
+            // whenever 3+ resource-accepting wagons exist (e.g. BoxWagon + CraftingWagon + custom wagon).
+            Type wagonBase = symbols.ResolveType(SymbolKeys.Types.WagonBase);
+            Type botBehaviorType = wagonBase?.Assembly.GetType("j.jk", throwOnError: false);
+            if (botBehaviorType != null && wagonBase != null)
+            {
+                _boxWagonType = ResolveWagonClass(symbols, "box");
+                _dynamiteWagonType = ResolveWagonClass(symbols, "dynamite");
+                foreach (MethodInfo m in botBehaviorType.GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly))
+                {
+                    if (m.ReturnType != typeof(int)) continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length != 2 || ps[0].ParameterType != ps[1].ParameterType) continue;
+                    Type pt = ps[0].ParameterType;
+                    if (!pt.IsValueType || !pt.IsGenericType) continue;
+                    Type[] gargs = pt.GetGenericArguments();
+                    if (gargs.Length == 2 && gargs[0] == typeof(float) && gargs[1] == wagonBase)
+                    {
+                        _botSortFloatField = pt.GetField("Cka", BindingFlags.Instance | BindingFlags.Public);
+                        _botSortWagonField = pt.GetField("CkB", BindingFlags.Instance | BindingFlags.Public);
+                        if (_botSortFloatField != null && _botSortWagonField != null &&
+                            MethodLookup.TryPatch(
+                                harmony,
+                                m,
+                                prefix: new HarmonyMethod(typeof(VanillaModifierAndUpgradeHooks), nameof(OnBotWagonSortComparePrefix)),
+                                postfix: null,
+                                logger,
+                                "M5Guard: " + botBehaviorType.FullName + "::" + m.Name + "(mv<float,PL>, mv<float,PL>) [strict weak ordering fix]"))
+                        {
+                            count++;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Ignore modded entities in Bot AI wagon targeting (M.Me::A(NV, PK, PL, int))
+            // so Bots treat modded wagons as collision-only and never target/interact with them.
+            Type botDeliverTaskType = wagonBase?.Assembly.GetType("M.Me", throwOnError: false);
+            if (botDeliverTaskType != null && wagonBase != null)
+            {
+                foreach (MethodInfo m in botDeliverTaskType.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.DeclaredOnly))
+                {
+                    if (m.ReturnType != typeof(bool)) continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 4 && ps[2].ParameterType == wagonBase && ps[3].ParameterType == typeof(int))
+                    {
+                        if (MethodLookup.TryPatch(
+                            harmony,
+                            m,
+                            prefix: new HarmonyMethod(typeof(VanillaModifierAndUpgradeHooks), nameof(OnBotWagonReachablePrefix)),
+                            postfix: null,
+                            logger,
+                            "M5Guard: " + botDeliverTaskType.FullName + "::" + m.Name + "(NV, PK, PL, int) [ignore modded wagons in Bot AI]"))
+                        {
+                            count++;
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -1120,6 +1187,55 @@ namespace OnRailed.GameBridge.Modifiers
             ResourceId id = GameWagonWrapper.ResolveWagonId(instance);
             if (!id.IsValid) return baseVal;
             return GameWagonWrapper.EvaluateStatInternal(instance, id, ReadTrueOneIndexedLevel(instance), stat, baseVal);
+        }
+
+        private static bool OnBotWagonReachablePrefix(object __2, ref bool __result)
+        {
+            if (__2 is IModdedEntityProxy)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool OnBotWagonSortComparePrefix(object __0, object __1, ref int __result)
+        {
+            if (_botSortFloatField == null || _botSortWagonField == null || __0 == null || __1 == null)
+            {
+                return true;
+            }
+            float f0 = (float)_botSortFloatField.GetValue(__0);
+            float f1 = (float)_botSortFloatField.GetValue(__1);
+            int cmp = f0.CompareTo(f1);
+            if (cmp != 0)
+            {
+                __result = cmp;
+                return false;
+            }
+            object w0 = _botSortWagonField.GetValue(__0);
+            object w1 = _botSortWagonField.GetValue(__1);
+            int r0 = GetBotWagonSortRank(w0, f0);
+            int r1 = GetBotWagonSortRank(w1, f1);
+            __result = r0.CompareTo(r1);
+            return false;
+        }
+
+        private static int GetBotWagonSortRank(object wagon, float fillRatio)
+        {
+            if (wagon == null) return 3;
+            bool isStorage = (_boxWagonType != null && _boxWagonType.IsInstanceOfType(wagon));
+            if (!isStorage && wagon is IModdedEntityProxy proxy && _session != null &&
+                _session.Registries.Wagons.TryGet(proxy.DefinitionId, out WagonDefinition def))
+            {
+                isStorage = def.BotHint == BotInteractionArchetype.Storage;
+            }
+            if (fillRatio < 0.5f)
+            {
+                if (_dynamiteWagonType != null && _dynamiteWagonType.IsInstanceOfType(wagon)) return 0;
+                return isStorage ? 2 : 1;
+            }
+            return isStorage ? 1 : 0;
         }
 
         // ---- Lv.4+ Visual Clamp Guards (MilkWagon & SlotWagon — Finalizer safe + preserves true level!) ----

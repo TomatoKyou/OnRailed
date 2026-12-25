@@ -829,7 +829,7 @@ namespace OnRailed.GameBridge.Entities
 
         internal bool TryInsertExistingNativeItem(object nativeItem)
         {
-            if (nativeItem == null) return false;
+            if (nativeItem == null || IsBurning || IsDestroyed) return false;
             if (_tryInsertItem != null)
             {
                 try
@@ -848,6 +848,7 @@ namespace OnRailed.GameBridge.Entities
 
         internal object TryExtractExistingNativeItem(ResourceId itemId)
         {
+            if (IsBurning || IsDestroyed) return null;
             IList children = ModdedEntityRuntimeBridge.GetChildrenList(_native);
             if (children == null) return null;
             for (int i = children.Count - 1; i >= 0; i--)

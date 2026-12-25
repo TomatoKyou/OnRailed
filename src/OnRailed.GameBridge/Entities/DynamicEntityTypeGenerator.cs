@@ -540,10 +540,21 @@ namespace OnRailed.GameBridge.Entities
                     typeof(bool),
                     new[] { ps[0].ParameterType, ps[1].ParameterType });
                 ILGenerator il = mb.GetILGenerator();
+                // Match vanilla p.pQ::A(nn, bool): delegate to base.A(item, isProbe) first so
+                // native upgrade bolts (It) and base wagon interactions work identically to vanilla.
+                Label retTrue = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldarg_2);
+                il.Emit(OpCodes.Call, tryInsert);
+                il.Emit(OpCodes.Brtrue_S, retTrue);
                 il.Emit(OpCodes.Ldarg_0);
                 il.Emit(OpCodes.Ldarg_1);
                 il.Emit(OpCodes.Ldarg_2);
                 il.Emit(OpCodes.Call, typeof(ModdedEntityRuntimeBridge).GetMethod(nameof(ModdedEntityRuntimeBridge.OnWagonTryInsertItem)));
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(retTrue);
+                il.Emit(OpCodes.Ldc_I4_1);
                 il.Emit(OpCodes.Ret);
                 tb.DefineMethodOverride(mb, tryInsert);
             }
@@ -566,6 +577,7 @@ namespace OnRailed.GameBridge.Entities
             }
 
             EmitVoidHookAfterBase(tb, ResolveNearest(tb.BaseType, _symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseLayoutChildren)), nameof(ModdedEntityRuntimeBridge.OnWagonLayoutChildren));
+            EmitVoidHookAfterBase(tb, ResolveNearest(tb.BaseType, tb.BaseType?.GetMethod("Ba", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null)), nameof(ModdedEntityRuntimeBridge.OnWagonExploded));
             EmitRenderModelOverride(tb, ResolveNearest(tb.BaseType, _symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseRenderModel)), nameof(ModdedEntityRuntimeBridge.OnWagonRenderModel));
 
             MethodInfo emitLight = _symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseEmitLight);
