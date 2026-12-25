@@ -39,12 +39,36 @@ namespace OnRailed.Runtime.Network
             new Dictionary<ResourceId, ChannelSubscription[]>();
         private readonly HashSet<int> _verifiedClientPeers = new HashSet<int>();
         private readonly HashSet<int> _rejectedPeers = new HashSet<int>();
+        private readonly HashSet<int> _observedRoomPeers = new HashSet<int>();
+        private readonly Dictionary<int, PeerRetryState> _hostHandshakeRetries =
+            new Dictionary<int, PeerRetryState>();
 
         private IPhotonTransportAdapter _transport;
         private int _pendingQueueCount;
         private int _hostPeerId = -1;
         private bool _clientSyncCompleted;
         private long _connectionEpoch;
+        private bool _observedInRoom;
+        private bool _observedWasHost;
+        private double _clientHelloRetryTimer;
+        private int _clientHelloAttempts;
+
+        private const double InitialRetryIntervalSeconds = 1.5;
+        private const double SubsequentRetryIntervalSeconds = 2.0;
+        private const int MaxHostRequestRetries = 5;
+        private const int MaxClientHelloRetries = 10;
+
+        private struct PeerRetryState
+        {
+            public double TimeRemaining;
+            public int RetriesRemaining;
+
+            public PeerRetryState(double timeRemaining, int retriesRemaining)
+            {
+                TimeRemaining = timeRemaining;
+                RetriesRemaining = retriesRemaining;
+            }
+        }
 
         public PhotonMultiplayerCoordinator(RuntimeSession session, IModLogger logger = null)
         {
@@ -131,6 +155,12 @@ namespace OnRailed.Runtime.Network
                 _connectionEpoch++;
                 _verifiedClientPeers.Clear();
                 _rejectedPeers.Clear();
+                _observedRoomPeers.Clear();
+                _hostHandshakeRetries.Clear();
+                _observedInRoom = false;
+                _observedWasHost = false;
+                _clientHelloRetryTimer = 0;
+                _clientHelloAttempts = 0;
                 _hostPeerId = -1;
                 _clientSyncCompleted = false;
             }
@@ -163,6 +193,306 @@ namespace OnRailed.Runtime.Network
 
             TryEnqueueWork(PendingWorkItem.ForPacket(senderPeerId, eventCode, copy, ReadEpoch()));
             return true;
+        }
+
+        /// <summary>
+        /// Synchronizes live Photon room membership on the main game thread.
+        /// Required because native PhotonBridge.dll handles joinRoomEventAction (255) and leaveRoomEventAction (254)
+        /// internally without forwarding them to the managed custom-event callback.
+        /// </summary>
+        public void SyncRoomMembership(
+            bool isConnected,
+            int localPeerId,
+            bool isHost,
+            int hostPeerId,
+            IReadOnlyList<int> roomPeerIds,
+            double elapsedSeconds)
+        {
+            if (!_session.RequiresMultiplayerIsolation)
+            {
+                return;
+            }
+
+            double dt = elapsedSeconds > 0 && !double.IsNaN(elapsedSeconds) && !double.IsInfinity(elapsedSeconds)
+                ? Math.Min(elapsedSeconds, 1.0)
+                : 0.0;
+
+            bool inRoomNow = isConnected && localPeerId >= 0;
+            if (!inRoomNow)
+            {
+                bool shouldDisconnect;
+                lock (_sync)
+                {
+                    shouldDisconnect = _observedInRoom;
+                }
+                if (shouldDisconnect)
+                {
+                    EnqueueDisconnected();
+                }
+                return;
+            }
+
+            // Wait until PhotonTransport::B()'s periodic peer-table snapshot (BMJ / BMK) includes localPeerId,
+            // guaranteeing IsHost and HostPeerId are authoritative before initiating Event 180 handshakes.
+            if (roomPeerIds == null || roomPeerIds.Count == 0 || !ContainsPeerId(roomPeerIds, localPeerId))
+            {
+                return;
+            }
+
+            IPhotonTransportAdapter transport = GetTransport();
+            if (transport == null)
+            {
+                return;
+            }
+
+            bool enteringRoom;
+            bool promotedToHost = false;
+            int previousHostPeerId = -1;
+            List<int> newlyJoinedRemotePeers = null;
+            List<int> departedRemotePeers = null;
+            List<int> retryHostRequests = null;
+            bool shouldSendClientHello = false;
+            int clientHelloTargetHost = hostPeerId;
+
+            lock (_sync)
+            {
+                enteringRoom = !_observedInRoom;
+                if (enteringRoom)
+                {
+                    _observedInRoom = true;
+                    _observedWasHost = isHost;
+                    _observedRoomPeers.Clear();
+                    _hostHandshakeRetries.Clear();
+                    _clientHelloRetryTimer = 0;
+                    _clientHelloAttempts = 0;
+
+                    for (int i = 0; i < roomPeerIds.Count; i++)
+                    {
+                        int p = roomPeerIds[i];
+                        if (p == localPeerId || p < 0) continue;
+                        _observedRoomPeers.Add(p);
+                        if (isHost && !_verifiedClientPeers.Contains(p) && !_rejectedPeers.Contains(p))
+                        {
+                            if (newlyJoinedRemotePeers == null) newlyJoinedRemotePeers = new List<int>();
+                            newlyJoinedRemotePeers.Add(p);
+                            _hostHandshakeRetries[p] = new PeerRetryState(InitialRetryIntervalSeconds, MaxHostRequestRetries);
+                        }
+                    }
+
+                    if (!isHost)
+                    {
+                        if (hostPeerId >= 0) _hostPeerId = hostPeerId;
+                        if (!_clientSyncCompleted)
+                        {
+                            shouldSendClientHello = true;
+                            _clientHelloAttempts = 1;
+                            _clientHelloRetryTimer = InitialRetryIntervalSeconds;
+                        }
+                    }
+                }
+                else
+                {
+                    if (!_observedWasHost && isHost)
+                    {
+                        promotedToHost = true;
+                        _observedWasHost = true;
+                        previousHostPeerId = _hostPeerId;
+                        _hostPeerId = -1;
+                        _clientSyncCompleted = false;
+                        _clientHelloRetryTimer = 0;
+                        _clientHelloAttempts = 0;
+                        _observedRoomPeers.Clear();
+                        _hostHandshakeRetries.Clear();
+
+                        for (int i = 0; i < roomPeerIds.Count; i++)
+                        {
+                            int p = roomPeerIds[i];
+                            if (p == localPeerId || p < 0) continue;
+                            _observedRoomPeers.Add(p);
+                            if (!_verifiedClientPeers.Contains(p) && !_rejectedPeers.Contains(p))
+                            {
+                                _hostHandshakeRetries[p] = new PeerRetryState(SubsequentRetryIntervalSeconds, MaxHostRequestRetries);
+                            }
+                        }
+                    }
+                    else if (isHost)
+                    {
+                        // Detect newly joined remote peers
+                        for (int i = 0; i < roomPeerIds.Count; i++)
+                        {
+                            int p = roomPeerIds[i];
+                            if (p == localPeerId || p < 0) continue;
+                            if (_observedRoomPeers.Add(p))
+                            {
+                                if (!_verifiedClientPeers.Contains(p) && !_rejectedPeers.Contains(p))
+                                {
+                                    if (newlyJoinedRemotePeers == null) newlyJoinedRemotePeers = new List<int>();
+                                    newlyJoinedRemotePeers.Add(p);
+                                    _hostHandshakeRetries[p] = new PeerRetryState(InitialRetryIntervalSeconds, MaxHostRequestRetries);
+                                }
+                            }
+                        }
+
+                        // Detect departed remote peers
+                        foreach (int existing in _observedRoomPeers)
+                        {
+                            if (!ContainsPeerId(roomPeerIds, existing))
+                            {
+                                if (departedRemotePeers == null) departedRemotePeers = new List<int>();
+                                departedRemotePeers.Add(existing);
+                            }
+                        }
+                        if (departedRemotePeers != null)
+                        {
+                            for (int i = 0; i < departedRemotePeers.Count; i++)
+                            {
+                                _observedRoomPeers.Remove(departedRemotePeers[i]);
+                                _hostHandshakeRetries.Remove(departedRemotePeers[i]);
+                            }
+                        }
+
+                        // Advance retry timers for still-unverified peers
+                        if (_hostHandshakeRetries.Count > 0 && dt > 0)
+                        {
+                            var retryKeys = new List<int>(_hostHandshakeRetries.Keys);
+                            for (int i = 0; i < retryKeys.Count; i++)
+                            {
+                                int p = retryKeys[i];
+                                if (_verifiedClientPeers.Contains(p) || _rejectedPeers.Contains(p) || !_observedRoomPeers.Contains(p))
+                                {
+                                    _hostHandshakeRetries.Remove(p);
+                                    continue;
+                                }
+
+                                PeerRetryState st = _hostHandshakeRetries[p];
+                                st.TimeRemaining -= dt;
+                                if (st.TimeRemaining <= 0)
+                                {
+                                    if (st.RetriesRemaining > 0)
+                                    {
+                                        if (retryHostRequests == null) retryHostRequests = new List<int>();
+                                        retryHostRequests.Add(p);
+                                        st.RetriesRemaining--;
+                                        st.TimeRemaining = SubsequentRetryIntervalSeconds;
+                                        _hostHandshakeRetries[p] = st;
+                                    }
+                                    else
+                                    {
+                                        _hostHandshakeRetries.Remove(p);
+                                    }
+                                }
+                                else
+                                {
+                                    _hostHandshakeRetries[p] = st;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Non-host client: track peers & detect host migration or retry ClientHello until Event 181 arrives
+                        _observedWasHost = false;
+                        _observedRoomPeers.Clear();
+                        for (int i = 0; i < roomPeerIds.Count; i++)
+                        {
+                            int p = roomPeerIds[i];
+                            if (p != localPeerId && p >= 0) _observedRoomPeers.Add(p);
+                        }
+
+                        if (hostPeerId >= 0 && _hostPeerId >= 0 && hostPeerId != _hostPeerId)
+                        {
+                            _hostPeerId = hostPeerId;
+                            _clientSyncCompleted = false;
+                            _clientHelloAttempts = 1;
+                            _clientHelloRetryTimer = InitialRetryIntervalSeconds;
+                            shouldSendClientHello = true;
+                        }
+                        else if (!_clientSyncCompleted)
+                        {
+                            if (hostPeerId >= 0 && _hostPeerId < 0) _hostPeerId = hostPeerId;
+                            if (dt > 0 && _clientHelloAttempts < MaxClientHelloRetries)
+                            {
+                                _clientHelloRetryTimer -= dt;
+                                if (_clientHelloRetryTimer <= 0)
+                                {
+                                    _clientHelloAttempts++;
+                                    _clientHelloRetryTimer = SubsequentRetryIntervalSeconds;
+                                    shouldSendClientHello = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            _clientHelloRetryTimer = 0;
+                        }
+                    }
+                }
+            }
+
+            if (enteringRoom)
+            {
+                _logger?.Info(
+                    "NetSync: Entered modded Photon room (localPeer=" + localPeerId +
+                    ", isHost=" + isHost +
+                    ", hostPeer=" + hostPeerId +
+                    ", peers=" + roomPeerIds.Count + ").");
+            }
+
+            if (promotedToHost)
+            {
+                _session.ClearAllRemoteConfigOverrides();
+                byte[] req = OnRailedWireProtocol.EncodeHandshakeRequestHello();
+                transport.Broadcast(OnRailedEventCodes.Handshake, req, reliable: true);
+                _logger?.Info(
+                    "NetSync: Promoted to Host" +
+                    (previousHostPeerId >= 0 ? " after peer " + previousHostPeerId + " left" : string.Empty) +
+                    "; cleared remote config overrides and requested Event 180 re-handshake.");
+                return;
+            }
+
+            if (departedRemotePeers != null)
+            {
+                for (int i = 0; i < departedRemotePeers.Count; i++)
+                {
+                    ProcessPeerLeft(departedRemotePeers[i]);
+                }
+            }
+
+            if (newlyJoinedRemotePeers != null)
+            {
+                for (int i = 0; i < newlyJoinedRemotePeers.Count; i++)
+                {
+                    int p = newlyJoinedRemotePeers[i];
+                    byte[] req = OnRailedWireProtocol.EncodeHandshakeRequestHello();
+                    transport.SendToPeer(OnRailedEventCodes.Handshake, req, reliable: true, p);
+                    _logger?.Info("NetSync: Peer " + p + " joined modded room; requested Event 180 handshake.");
+                }
+            }
+
+            if (retryHostRequests != null)
+            {
+                for (int i = 0; i < retryHostRequests.Count; i++)
+                {
+                    int p = retryHostRequests[i];
+                    byte[] req = OnRailedWireProtocol.EncodeHandshakeRequestHello();
+                    transport.SendToPeer(OnRailedEventCodes.Handshake, req, reliable: true, p);
+                    _logger?.Info("NetSync: Re-requested Event 180 handshake from unverified peer " + p + ".");
+                }
+            }
+
+            if (shouldSendClientHello)
+            {
+                SendClientHello(transport, clientHelloTargetHost);
+            }
+        }
+
+        private static bool ContainsPeerId(IReadOnlyList<int> peerIds, int target)
+        {
+            for (int i = 0; i < peerIds.Count; i++)
+            {
+                if (peerIds[i] == target) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -284,7 +614,7 @@ namespace OnRailed.Runtime.Network
             int localPeerId = transport.LocalPeerId;
             if (transport.IsHost)
             {
-                if (peerId != localPeerId)
+                if (peerId != localPeerId && !IsPeerVerified(peerId))
                 {
                     byte[] req = OnRailedWireProtocol.EncodeHandshakeRequestHello();
                     transport.SendToPeer(OnRailedEventCodes.Handshake, req, reliable: true, peerId);

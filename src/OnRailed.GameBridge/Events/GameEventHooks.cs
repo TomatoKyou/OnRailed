@@ -222,10 +222,11 @@ namespace OnRailed.GameBridge.Events
         private static void OnGameUpdatePostfix(GameTime __0)
         {
             long tick = ++_tickCount;
-            _session?.Multiplayer.PumpPendingEvents();
-
             TimeSpan total = __0 != null ? __0.TotalGameTime : TimeSpan.Zero;
             TimeSpan elapsed = __0 != null ? __0.ElapsedGameTime : TimeSpan.Zero;
+
+            OnRailed.GameBridge.Network.GamePhotonTransportBridge.PollActiveTransport(elapsed.TotalSeconds);
+            _session?.Multiplayer.PumpPendingEvents();
 
             VanillaModifierAndUpgradeHooks.OnFrameTick();
             EnsureBehaviorsInitialized();

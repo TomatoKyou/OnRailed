@@ -18,7 +18,7 @@ OnRailed is an unofficial, fan-made community project and is **not affiliated wi
 - OnRailed enforces strict isolation by default to protect official services and vanilla players:
   - **Official crash dumper & telemetry uploads are disabled** (crashes are written locally to `onrailed/logs/`).
   - **Official leaderboard & score submissions are blocked** whenever mods are active.
-  - **Modded saves are stored separately** (`onrailed/saves/`) so vanilla save files are never modified.
+  - **Modded saves are stored separately** (`%LOCALAPPDATA%\Daedalic Entertainment GmbH\Unrailed\GameState\Modded\AllPlayers\`) so vanilla save files are never modified.
   - **Multiplayer lobbies are isolated** from vanilla matchmaking and crossplay when gameplay mods are loaded.
 - **Immediate Removal Policy:** If we receive a **DMCA notice or any direct request from the game's developers, publishers, or rights holders**, this repository and any distributed packages will be **taken down immediately**.
 
@@ -41,7 +41,7 @@ In the interest of transparency:
 ## Key Features
 
 - **Non-Destructive Installation (`OnRailed.Installer.exe`):** Auto-detects Steam *Unrailed!*, backs up the original `UnrailedGame.exe.config`, verifies installation integrity, and cleanly restores vanilla *Unrailed!* on uninstall.
-- **Built-In Safety Isolation:** Crash-reporting guard, leaderboard block, isolated save storage (`onrailed/saves/`), and isolated modded multiplayer rooms.
+- **Built-In Safety Isolation:** Crash-reporting guard, leaderboard block, isolated save storage (`%LOCALAPPDATA%\Daedalic Entertainment GmbH\Unrailed\GameState\Modded\AllPlayers\`), and isolated modded multiplayer rooms.
 - **Multiplayer Sync & Handshake:** Verifies matching gameplay mods and schema hashes between Host and Clients on join, syncs custom entity/biome IDs, and mirrors Host mod settings to all connected clients.
 - **Per-World Mod Settings & Lobby UI:**
   - Main Menu **Mod Settings** act as your default settings for new worlds.
@@ -68,7 +68,7 @@ In the interest of transparency:
 
 ### Uninstalling (Restore Vanilla *Unrailed!*)
 - Run **`OnRailed.Installer.exe`** and choose **`[3] Uninstall OnRailed`**.
-- Your vanilla `UnrailedGame.exe.config` is restored byte-for-byte, while your modded saves in `onrailed/saves/` are kept safe.
+- Your vanilla `UnrailedGame.exe.config` is restored byte-for-byte, while your modded saves under `%LOCALAPPDATA%\Daedalic Entertainment GmbH\Unrailed\GameState\Modded\AllPlayers\` are kept safe.
 
 ---
 

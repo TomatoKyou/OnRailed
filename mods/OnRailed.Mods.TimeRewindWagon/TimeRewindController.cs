@@ -49,7 +49,6 @@ namespace OnRailed.Mods.TimeRewindWagon
         private IWagonInstance _activeWagon;
         private object _activeNativeWagon;
         private int _activeWagonEntityId;
-        private bool _wagonHudPatched;
         private bool _hasCubeTransform;
         private Matrix _cachedWagonWorldMatrix = Matrix.Identity;
         private Vector3 _cachedCubeLocalCenter = new Vector3(0f, 0f, RubiksCubeAnimator.RestCenterZ);
@@ -150,9 +149,10 @@ namespace OnRailed.Mods.TimeRewindWagon
 
         private void InstallPatches(ILowLevelModContext lowLevel)
         {
-            // 1. Pure-GPU full-frame capture & station shop preview/pricing hooks
+            // 1. Pure-GPU full-frame capture, 3D HUD prompt, & station shop preview/pricing hooks
             ApplyPatch(_bridge.GameDrawMethod, prefix: nameof(OnGameDrawPrefix));
             ApplyPatch(_bridge.SetRenderTargetMethod, prefix: nameof(OnSetRenderTargetPrefix));
+            ApplyPatch(_bridge.WorldRenderHudOverlayMethod, postfix: nameof(OnWorldHudOverlayDrawPostfix));
             ApplyPatch(_bridge.ShopOfferBaseDrawMethod, postfix: nameof(OnShopOfferDrawPostfix));
             ApplyPatch(_bridge.ShopUpgradeOfferRefreshMethod, postfix: nameof(OnShopUpgradeRefreshPostfix));
 
@@ -223,18 +223,8 @@ namespace OnRailed.Mods.TimeRewindWagon
             _activeWagon = wagon;
             _activeWagonEntityId = wagon != null ? wagon.EntityId : 0;
             _activeNativeWagon = FindNativeWagonById(_activeWagonEntityId);
-            EnsureWagonHudPatch(_activeNativeWagon);
             _hasCubeTransform = false;
             ResetToIdle(clearHistory: true);
-        }
-
-        private void EnsureWagonHudPatch(object nativeWagon)
-        {
-            if (_wagonHudPatched || nativeWagon == null) return;
-            MethodInfo hudMethod = _bridge.ResolveWagonHudOverlayMethod(nativeWagon);
-            if (hudMethod == null) return;
-            _wagonHudPatched = true;
-            ApplyPatch(hudMethod, postfix: nameof(OnWagonHudDrawPostfix));
         }
 
         public void UnregisterWagon(IWagonInstance wagon)
@@ -284,7 +274,6 @@ namespace OnRailed.Mods.TimeRewindWagon
             {
                 _activeNativeWagon = FindNativeWagonById(_activeWagonEntityId);
             }
-            EnsureWagonHudPatch(_activeNativeWagon);
 
             // Freeze any Companion Bots immediately during Solving/Rewinding so residual movement stops completely
             if (ShouldPauseSimulation)
@@ -1168,15 +1157,12 @@ namespace OnRailed.Mods.TimeRewindWagon
             }
         }
 
-        private static void OnWagonHudDrawPostfix(object __instance, object __0)
+        private static void OnWorldHudOverlayDrawPostfix(object __0)
         {
             TimeRewindController ctrl = Instance;
-            if (ctrl == null || __instance == null || __0 == null) return;
-            if (ctrl._phase != RewindPhase.Armed) return;
-            if (ctrl._activeWagonEntityId != 0 && ctrl._bridge.GetEntityId(__instance) == ctrl._activeWagonEntityId)
-            {
-                ctrl._bridge.DrawMainActionButtonPrompt(__0, __instance, ctrl._globalTime);
-            }
+            if (ctrl == null || __0 == null) return;
+            if (ctrl._phase != RewindPhase.Armed || ctrl._activeNativeWagon == null) return;
+            ctrl._bridge.DrawMainActionButtonPromptOnHud(__0, ctrl._activeNativeWagon, ctrl._globalTime);
         }
 
         private static void OnGameDrawPrefix(object __instance)

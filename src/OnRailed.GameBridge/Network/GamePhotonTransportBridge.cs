@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using OnRailed.Api;
@@ -17,6 +18,12 @@ namespace OnRailed.GameBridge.Network
 
         private static RuntimeSession _session;
         private static IModLogger _logger;
+        private static GamePhotonTransportBridge _activeBridge;
+        private static readonly int[] EmptyPeerIds = new int[0];
+
+        private readonly List<int> _polledPeerIds = new List<int>(8);
+        private int _pollFrameCounter;
+        private bool _lastPollInRoom;
 
         private readonly Type _photonTransportType;
         private readonly MethodInfo _getTransportMethod;
@@ -54,6 +61,7 @@ namespace OnRailed.GameBridge.Network
             _logger = logger;
 
             var adapter = new GamePhotonTransportBridge(symbols);
+            _activeBridge = adapter;
             session.Multiplayer.AttachTransport(adapter);
 
             // When no multiplayer-isolated mods ("both"/"host") are loaded, leave vanilla Photon rooms 100% untouched.
@@ -174,20 +182,110 @@ namespace OnRailed.GameBridge.Network
             }
         }
 
+        internal static void PollActiveTransport(double elapsedSeconds)
+        {
+            GamePhotonTransportBridge bridge = _activeBridge;
+            RuntimeSession session = _session;
+            if (bridge == null || session == null || !session.RequiresMultiplayerIsolation)
+            {
+                return;
+            }
+
+            bridge.PollRoomMembership(session, elapsedSeconds);
+        }
+
+        private void PollRoomMembership(RuntimeSession session, double elapsedSeconds)
+        {
+            object transport = GetTransportInstance();
+            int localPeerId = -1;
+            if (transport != null && _getLocalPeerIdMethod != null)
+            {
+                try { localPeerId = (int)_getLocalPeerIdMethod.Invoke(transport, null); }
+                catch { localPeerId = -1; }
+            }
+
+            bool inRoomNow = transport != null && localPeerId >= 0;
+            if (!inRoomNow)
+            {
+                if (_lastPollInRoom)
+                {
+                    _lastPollInRoom = false;
+                    _pollFrameCounter = 0;
+                    _polledPeerIds.Clear();
+                    session.Multiplayer.SyncRoomMembership(false, -1, false, -1, EmptyPeerIds, elapsedSeconds);
+                }
+                return;
+            }
+
+            // On transition into a room, poll immediately; thereafter sample room peers every 5 frames (~12Hz)
+            // to match PhotonTransport::B()'s periodic BMJ refresh cadence with negligible GC overhead.
+            bool justEntered = !_lastPollInRoom;
+            _lastPollInRoom = true;
+            _pollFrameCounter++;
+            if (!justEntered && (_pollFrameCounter % 5) != 0)
+            {
+                return;
+            }
+
+            bool isHost = false;
+            if (_isHostMethod != null)
+            {
+                try { isHost = (bool)_isHostMethod.Invoke(transport, null); }
+                catch { isHost = false; }
+            }
+
+            int hostPeerId = -1;
+            _polledPeerIds.Clear();
+            if (_getRoomPeersMethod != null && _peerIdField != null && _peerIsHostField != null)
+            {
+                try
+                {
+                    if (_getRoomPeersMethod.Invoke(transport, null) is IEnumerable peers)
+                    {
+                        foreach (object peer in peers)
+                        {
+                            if (peer == null) continue;
+                            int pid = (int)_peerIdField.GetValue(peer);
+                            _polledPeerIds.Add(pid);
+                            if ((bool)_peerIsHostField.GetValue(peer))
+                            {
+                                hostPeerId = pid;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    _polledPeerIds.Clear();
+                }
+            }
+
+            // Multiply elapsedSeconds by 5 when sampling every 5 frames so retry timers track real wall time accurately.
+            double effectiveDt = justEntered ? elapsedSeconds : elapsedSeconds * 5.0;
+            session.Multiplayer.SyncRoomMembership(true, localPeerId, isHost, hostPeerId, _polledPeerIds, effectiveDt);
+        }
+
         public void SendToPeer(byte eventCode, byte[] data, bool reliable, int targetPeerId)
         {
             object transport = GetTransportInstance();
             if (transport == null || _sendToPeerMethod == null) return;
             byte[] payload = data ?? new byte[0];
-            _sendToPeerMethod.Invoke(transport, new object[]
+            try
             {
-                eventCode,
-                payload,
-                0,
-                payload.Length,
-                reliable,
-                targetPeerId
-            });
+                _sendToPeerMethod.Invoke(transport, new object[]
+                {
+                    eventCode,
+                    payload,
+                    0,
+                    payload.Length,
+                    reliable,
+                    targetPeerId
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("PhotonSync: SendToPeer failed (eventCode=" + eventCode + ", targetPeer=" + targetPeerId + ", bytes=" + payload.Length + ").", ex);
+            }
         }
 
         public void Broadcast(byte eventCode, byte[] data, bool reliable)
@@ -195,14 +293,21 @@ namespace OnRailed.GameBridge.Network
             object transport = GetTransportInstance();
             if (transport == null || _sendBroadcastMethod == null) return;
             byte[] payload = data ?? new byte[0];
-            _sendBroadcastMethod.Invoke(transport, new object[]
+            try
             {
-                eventCode,
-                payload,
-                0,
-                payload.Length,
-                reliable
-            });
+                _sendBroadcastMethod.Invoke(transport, new object[]
+                {
+                    eventCode,
+                    payload,
+                    0,
+                    payload.Length,
+                    reliable
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("PhotonSync: Broadcast failed (eventCode=" + eventCode + ", bytes=" + payload.Length + ").", ex);
+            }
         }
 
         public void Disconnect()

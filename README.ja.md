@@ -18,7 +18,7 @@ OnRailed は非公式のファンメイドプロジェクトであり、**Indoor
 - 公式サーバーやバニラ環境へ影響を与えないよう、以下の安全隔離を標準で組み込んでいます。
   - **公式クラッシュダンパー／テレメトリ送信の遮断**（クラッシュログは `onrailed/logs/` にローカル保存）
   - **公式リーダーボード・スコア送信のブロック**（Mod 有効時）
-  - **セーブデータの完全分離**（Mod 環境のセーブは `onrailed/saves/` へ隔離し、バニラセーブを汚染しません）
+  - **セーブデータの完全分離**（Mod 環境のセーブは `%LOCALAPPDATA%\Daedalic Entertainment GmbH\Unrailed\GameState\Modded\AllPlayers\` へ隔離し、バニラセーブを汚染しません）
   - **マルチプレイロビーの分離**（ゲームプレイ変更 Mod 有効時はバニラマッチメイキング・クロスプレイから隔離）
 - **即時削除対応:** ゲーム開発陣・パブリッシャー・権利者様より **DMCA 通告または削除のご連絡をいただいた場合は、本リポジトリおよび配布物を即刻削除いたします**。
 
@@ -41,7 +41,7 @@ OnRailed は非公式のファンメイドプロジェクトであり、**Indoor
 ## 主な機能
 
 - **安全な単体インストーラー (`OnRailed.Installer.exe`):** Steam 版 *Unrailed!* の自動検出、`UnrailedGame.exe.config` のバックアップと冪等な適用、整合性検証、バニラ状態への完全復元に対応。
-- **標準の安全隔離基盤:** クラッシュ送信遮断、リーダーボード送信遮断、セーブ分離（`onrailed/saves/`）、マルチプレイロビー隔離。
+- **標準の安全隔離基盤:** クラッシュ送信遮断、リーダーボード送信遮断、セーブ分離（`%LOCALAPPDATA%\Daedalic Entertainment GmbH\Unrailed\GameState\Modded\AllPlayers\`）、マルチプレイロビー隔離。
 - **マルチプレイ同期＆整合性チェック:** ホスト・クライアント間で導入 Mod とスキーマハッシュを照合し、カスタム ID や Mod 設定を自動同期します。
 - **ワールド／セーブごとの Mod 設定＆ロビー UI:**
   - メインメニューの **Mod設定** は新しいワールドのデフォルト設定として保存されます。
@@ -68,7 +68,7 @@ OnRailed は非公式のファンメイドプロジェクトであり、**Indoor
 
 ### アンインストール（バニラへ戻す）
 - **`OnRailed.Installer.exe`** を起動し、**`[3] Uninstall OnRailed`** を選択します。
-- `UnrailedGame.exe.config` がバニラの状態へバイト単位で復元されます（`onrailed/saves/` 内の Mod セーブは保護されます）。
+- `UnrailedGame.exe.config` がバニラの状態へバイト単位で復元されます（`%LOCALAPPDATA%\Daedalic Entertainment GmbH\Unrailed\GameState\Modded\AllPlayers\` 内の Mod セーブは保護されます）。
 
 ---
 

@@ -14,6 +14,7 @@ using OnRailed.Api.Network;
 using OnRailed.Api.Registries;
 using OnRailed.GameBridge.Entities;
 using OnRailed.GameBridge.LowLevel;
+using OnRailed.GameBridge.Modifiers;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
 using OnRailed.Runtime.Config;
@@ -42,6 +43,8 @@ namespace OnRailed.NetSim.Tests
             Run("M5.5 LowLevelNetworkService routing, unverified drop & payload cap", TestLowLevelRawNetworkRouting);
             Run("M5.5 LowLevelSymbolService custom anchor resolution & cache round-trip on live UnrailedPC", TestLowLevelCustomAnchorOnLiveBinary);
             Run("M5.5 LowLevelPatchManager scoping, conflict audit & fail-closed isolation guard", TestLowLevelPatchManagerGuard);
+            Run("Photon room-polling handshake & Lobby config sync without native 255/254 callbacks", TestPhotonRoomPollingHandshakeWithout255Callback);
+            Run("Live UnrailedPC m.mF::a(Io) null-SimContext transpiler & ar() null-carriage guard", TestTrainNullSimContextRepositionGuardOnLiveBinary);
 
             Console.WriteLine();
             Console.WriteLine("NetSim Results: " + _passed + " passed, " + _failed + " failed.");
@@ -997,6 +1000,126 @@ namespace OnRailed.NetSim.Tests
                 }
                 finally
                 {
+                    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                }
+            }
+            finally
+            {
+                session?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestPhotonRoomPollingHandshakeWithout255Callback()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_poll_mp_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession hostSession = null;
+            RuntimeSession clientSession = null;
+            try
+            {
+                IConfigEntry<bool> hostAddStarting = null;
+                IConfigEntry<bool> clientAddStarting = null;
+
+                void RegisterWagon(RuntimeSession s)
+                {
+                    IModRegistries r = s.Registries.CreateScopedRegistries("industrial_rails", ModEnvironment.Both);
+                    r.Wagons.Register(
+                        new ResourceId("industrial_rails", "rubiks_wagon"),
+                        new WagonDefinition.Builder(new ResourceId("industrial_rails", "m_rubiks")).Build());
+                }
+
+                hostSession = CreateSimulatedSession(Path.Combine(tempDir, "host"), (s, cfg) =>
+                {
+                    RegisterWagon(s);
+                    hostAddStarting = cfg.Bind("Gameplay", "add_to_starting_train", false, "", SyncPolicy.HostEnforced);
+                });
+                clientSession = CreateSimulatedSession(Path.Combine(tempDir, "client"), (s, cfg) =>
+                {
+                    RegisterWagon(s);
+                    clientAddStarting = cfg.Bind("Gameplay", "add_to_starting_train", false, "", SyncPolicy.HostEnforced);
+                });
+
+                var room = new SimulatedPhotonRoom();
+                room.AddPeer(1, isHost: true, hostSession);
+                room.AddPeer(2, isHost: false, clientSession);
+
+                // 1. Before BMJ populates (empty peer list), SyncRoomMembership must wait without sending Event 180
+                hostSession.Multiplayer.SyncRoomMembership(true, 1, false, -1, new int[0], 0.016);
+                clientSession.Multiplayer.SyncRoomMembership(true, 2, false, -1, new int[0], 0.016);
+                room.PumpAll();
+                Assert(!clientSession.Multiplayer.IsClientSyncCompleted, "Must not complete sync before BMJ includes localPeerId.");
+
+                // 2. Host enters room alone (peers=[1]), then Client joins (peers=[1, 2]) — NO 255 callback fired!
+                hostSession.Multiplayer.SyncRoomMembership(true, 1, true, 1, new[] { 1 }, 0.016);
+                room.PumpAll();
+                Assert(!hostSession.Multiplayer.IsPeerVerified(2), "Peer 2 has not joined yet.");
+
+                hostSession.Multiplayer.SyncRoomMembership(true, 1, true, 1, new[] { 1, 2 }, 0.08);
+                clientSession.Multiplayer.SyncRoomMembership(true, 2, false, 1, new[] { 1, 2 }, 0.08);
+                room.PumpAll();
+
+                Assert(hostSession.Multiplayer.IsPeerVerified(2), "Host must verify peer 2 via room-polling handshake.");
+                Assert(clientSession.Multiplayer.IsClientSyncCompleted, "Client must complete Event 181 sync via room-polling handshake.");
+                Assert(clientAddStarting.Value == false, "Initial HostEnforced value should be false.");
+
+                // 3. Host edits Lobby MOD settings and re-broadcasts Event 181
+                hostAddStarting.Value = true;
+                hostSession.Multiplayer.BroadcastUpdatedRegistrySync();
+                room.PumpAll();
+                Assert(clientAddStarting.Value == true,
+                    "Client must receive updated HostEnforced config after Host Lobby edit.");
+
+                // 4. Client leaves room via opLeaveRoom (no explicit Disconnect() hook) -> both sides reset cleanly
+                hostSession.Multiplayer.SyncRoomMembership(true, 1, true, 1, new[] { 1 }, 0.08);
+                clientSession.Multiplayer.SyncRoomMembership(false, -1, false, -1, new int[0], 0.08);
+                hostSession.Multiplayer.PumpPendingEvents();
+                clientSession.Multiplayer.PumpPendingEvents();
+                room.PumpAll();
+
+                Assert(!hostSession.Multiplayer.IsPeerVerified(2), "Host must clear departed peer 2 from verified set.");
+                Assert(!clientSession.Multiplayer.IsClientSyncCompleted, "Client must clear sync state after leaving room.");
+                Assert(clientAddStarting.Value == false,
+                    "Client must restore local config default after leaving room.");
+            }
+            finally
+            {
+                hostSession?.LogManager.FlushAndClose();
+                clientSession?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestTrainNullSimContextRepositionGuardOnLiveBinary()
+        {
+            string exePath = Path.Combine(GameDir, "UnrailedGame.exe");
+            if (!File.Exists(exePath))
+            {
+                Console.WriteLine("  (Skipped live train guard test: UnrailedGame.exe not present)");
+                return;
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_trainguard_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession session = null;
+            var harmony = new Harmony("onrailed.test.trainguard." + Guid.NewGuid().ToString("N"));
+            try
+            {
+                byte[] pcBytes = UnrailedPackerDecryptor.ExtractUnrailedPcBytes(exePath);
+                Assembly unrailedPc = Assembly.Load(pcBytes);
+                ResolveEventHandler resolver = (s, e) => new AssemblyName(e.Name).Name == "UnrailedPC" ? unrailedPc : null;
+                AppDomain.CurrentDomain.AssemblyResolve += resolver;
+                try
+                {
+                    session = CreateSimulatedSession(tempDir, null);
+                    SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
+
+                    int count = StartingTrainHooks.Install(harmony, session, symbols, logger: null);
+                    Assert(count >= 6, "Expected >= 6 StartingTrain + TrainGuard patches installed, got " + count);
+                    Assert(StartingTrainHooks.LastRepositionGuardSiteCount == 3,
+                        "Expected 3 null-SimContext rail-traversal sites guarded in m.mF::a(Io), got " + StartingTrainHooks.LastRepositionGuardSiteCount);
+                }
+                finally
+                {
+                    harmony.UnpatchSelf();
                     AppDomain.CurrentDomain.AssemblyResolve -= resolver;
                 }
             }

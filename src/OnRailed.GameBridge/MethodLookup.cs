@@ -72,7 +72,8 @@ namespace OnRailed.GameBridge
             HarmonyMethod postfix,
             IModLogger logger,
             string description,
-            HarmonyMethod finalizer = null)
+            HarmonyMethod finalizer = null,
+            HarmonyMethod transpiler = null)
         {
             if (target == null)
             {
@@ -82,7 +83,7 @@ namespace OnRailed.GameBridge
 
             try
             {
-                harmony.Patch(target, prefix: prefix, postfix: postfix, finalizer: finalizer);
+                harmony.Patch(target, prefix: prefix, postfix: postfix, transpiler: transpiler, finalizer: finalizer, ilmanipulator: null);
                 logger?.Info("Patched: " + description);
                 return true;
             }

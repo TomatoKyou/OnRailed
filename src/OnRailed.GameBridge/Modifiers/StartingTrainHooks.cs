@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using OnRailed.Api;
@@ -28,7 +29,10 @@ namespace OnRailed.GameBridge.Modifiers
         private static RuntimeSession _session;
         private static IModLogger _logger;
         private static Type _wagonTypeEnum;
+        private static Type _simContextType;
         private static Type _gameModeEnumType;
+        private static int _repositionGuardSiteCount;
+        internal static int LastRepositionGuardSiteCount => _repositionGuardSiteCount;
         private static Dictionary<Type, string> _modeTypeToName;
         private static FieldInfo _savedCarriagesField;
         private static MethodInfo _getCarriages;
@@ -46,6 +50,7 @@ namespace OnRailed.GameBridge.Modifiers
             Type trainType = symbols.ResolveType(SymbolKeys.Types.TrainEntity);
             Type wagonBaseType = symbols.ResolveType(SymbolKeys.Types.WagonBase);
             _wagonTypeEnum = symbols.ResolveType(SymbolKeys.Types.WagonTypeEnum);
+            _simContextType = symbols.ResolveType(SymbolKeys.Types.SimContext);
             _getCarriages = symbols.ResolveMethod(SymbolKeys.Methods.TrainEntityGetCarriages);
             _createWagonByType = symbols.ResolveMethod(SymbolKeys.Methods.WagonBaseCreateByType);
 
@@ -131,11 +136,184 @@ namespace OnRailed.GameBridge.Modifiers
                 patched++;
             }
 
+            // Null-safety guards for vanilla m.mF::a(Io) & m.mF::ar() when starting trains have 5+ wagons
+            // (aT() >= initial rail count CHQ causes client frame-1 n.nN::Z() -> m.mF::aR() -> m.mF::a(null)
+            // to dereference P_0.axW in vanilla IL, or ar() to index null un-replicated carriages).
+            if (_simContextType != null)
+            {
+                MethodInfo repositionMethod = trainType.GetMethod(
+                    "a",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null,
+                    new[] { _simContextType },
+                    null);
+                if (repositionMethod != null && repositionMethod.ReturnType == typeof(void))
+                {
+                    _repositionGuardSiteCount = 0;
+                    MethodInfo transpiler = typeof(StartingTrainHooks).GetMethod(
+                        nameof(RepositionNullSimContextTranspiler),
+                        BindingFlags.Static | BindingFlags.NonPublic);
+                    if (MethodLookup.TryPatch(
+                        harmony,
+                        repositionMethod,
+                        prefix: null,
+                        postfix: null,
+                        logger,
+                        "M5Guard: " + trainType.FullName + "::a(" + _simContextType.Name + ") [null-safe SimContext rail traversal]",
+                        transpiler: new HarmonyMethod(transpiler)))
+                    {
+                        patched++;
+                        if (_repositionGuardSiteCount == 0)
+                        {
+                            logger?.Warn("StartingTrainHooks: TrainEntity::a(Io) transpiler matched 0 rail-traversal site(s); verify IL pattern.");
+                        }
+                        else
+                        {
+                            logger?.Info("StartingTrainHooks: Guarded " + _repositionGuardSiteCount + " null-SimContext rail traversal site(s) in " + trainType.FullName + "::a(Io).");
+                        }
+                    }
+                }
+            }
+
+            MethodInfo statsTickMethod = trainType.GetMethod(
+                "ar",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                Type.EmptyTypes,
+                null);
+            if (statsTickMethod != null && statsTickMethod.ReturnType == typeof(void))
+            {
+                MethodInfo statsPrefix = typeof(StartingTrainHooks).GetMethod(
+                    nameof(GuardTrainStatsTickPrefix),
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                if (MethodLookup.TryPatch(
+                    harmony,
+                    statsTickMethod,
+                    prefix: new HarmonyMethod(statsPrefix),
+                    postfix: null,
+                    logger,
+                    "M5Guard: " + trainType.FullName + "::ar() [null-carriage replication guard]"))
+                {
+                    patched++;
+                }
+            }
+
             if (patched > 0)
             {
                 logger?.Info("StartingTrainHooks: Installed " + patched + " starting-train hook(s) (mapped " + _modeTypeToName.Count + " GameMode types).");
             }
             return patched;
+        }
+
+        private static bool IsLdarg1(CodeInstruction ci)
+        {
+            if (ci.opcode == OpCodes.Ldarg_1) return true;
+            if ((ci.opcode == OpCodes.Ldarg_S || ci.opcode == OpCodes.Ldarg) && ci.operand != null)
+            {
+                try { return Convert.ToInt32(ci.operand) == 1; }
+                catch { return false; }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Replaces every `rail.D(P_0.axW)` sequence inside <c>m.mF::a(Io)</c> with a null-safe check on
+        /// <c>P_0</c>, <c>rail</c>, and <c>P_0.axW</c> so <c>m.mF::aR() -> a(null)</c> falls back to the
+        /// existing vanilla `if (or2 == null) or2 = or3/or5;` path instead of crashing with NullReferenceException
+        /// when a 5+ carriage starting train spans past initial rail count CHQ.
+        /// </summary>
+        internal static IEnumerable<CodeInstruction> RepositionNullSimContextTranspiler(
+            IEnumerable<CodeInstruction> instructions,
+            ILGenerator il)
+        {
+            var list = new List<CodeInstruction>(instructions);
+            if (_simContextType == null || il == null) return list;
+
+            var output = new List<CodeInstruction>(list.Count + 36);
+            int guarded = 0;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (i + 2 < list.Count &&
+                    list[i + 1].labels.Count == 0 &&
+                    list[i + 2].labels.Count == 0 &&
+                    IsLdarg1(list[i]) &&
+                    list[i + 1].opcode == OpCodes.Ldfld &&
+                    list[i + 1].operand is FieldInfo gridField &&
+                    gridField.DeclaringType == _simContextType &&
+                    (list[i + 2].opcode == OpCodes.Callvirt || list[i + 2].opcode == OpCodes.Call) &&
+                    list[i + 2].operand is MethodInfo nextRailMethod &&
+                    !nextRailMethod.IsStatic &&
+                    nextRailMethod.ReturnType == nextRailMethod.DeclaringType)
+                {
+                    ParameterInfo[] mps = nextRailMethod.GetParameters();
+                    if (mps.Length == 1 && mps[0].ParameterType == gridField.FieldType)
+                    {
+                        Label skipPopBoth = il.DefineLabel();
+                        Label skipPopRail = il.DefineLabel();
+                        Label done = il.DefineLabel();
+
+                        // Stack on entry: [rail]
+                        var first = new CodeInstruction(OpCodes.Ldarg_1);
+                        first.labels.AddRange(list[i].labels);
+                        first.blocks.AddRange(list[i].blocks);
+                        output.Add(first);
+                        output.Add(new CodeInstruction(OpCodes.Brfalse, skipPopRail));
+
+                        output.Add(new CodeInstruction(OpCodes.Dup));
+                        output.Add(new CodeInstruction(OpCodes.Brfalse, skipPopRail));
+
+                        output.Add(new CodeInstruction(OpCodes.Ldarg_1));
+                        output.Add(new CodeInstruction(OpCodes.Ldfld, gridField));
+                        output.Add(new CodeInstruction(OpCodes.Dup));
+                        output.Add(new CodeInstruction(OpCodes.Brfalse, skipPopBoth));
+
+                        output.Add(new CodeInstruction(list[i + 2].opcode, nextRailMethod));
+                        output.Add(new CodeInstruction(OpCodes.Br, done));
+
+                        var popBoth = new CodeInstruction(OpCodes.Pop);
+                        popBoth.labels.Add(skipPopBoth);
+                        output.Add(popBoth);
+
+                        var popRail = new CodeInstruction(OpCodes.Pop);
+                        popRail.labels.Add(skipPopRail);
+                        output.Add(popRail);
+                        output.Add(new CodeInstruction(OpCodes.Ldnull));
+
+                        var doneInst = new CodeInstruction(OpCodes.Nop);
+                        doneInst.labels.Add(done);
+                        doneInst.blocks.AddRange(list[i + 2].blocks);
+                        output.Add(doneInst);
+
+                        guarded++;
+                        i += 2;
+                        continue;
+                    }
+                }
+
+                output.Add(list[i]);
+            }
+
+            _repositionGuardSiteCount = guarded;
+            return output;
+        }
+
+        private static bool GuardTrainStatsTickPrefix(object __instance)
+        {
+            if (__instance == null || _getCarriages == null) return true;
+            try
+            {
+                if (!(_getCarriages.Invoke(__instance, null) is IList list)) return false;
+                for (int i = 1; i < list.Count; i++)
+                {
+                    if (list[i] == null) return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            return true;
         }
 
         private static void SetupSavedOrFreshPrefix(object __instance, out bool __state)

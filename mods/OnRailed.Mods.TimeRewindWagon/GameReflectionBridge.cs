@@ -92,11 +92,13 @@ namespace OnRailed.Mods.TimeRewindWagon
         private readonly Dictionary<string, object> _modelLookupCache = new Dictionary<string, object>(StringComparer.Ordinal);
         private object _modelLookupAssetMgr;
 
-        // Native HUD button icon prompt (J.JZ -> k.ky.Bpm.b() -> h.hP::A(KH, Vector3, float) + H.HR.i() -> i.iZ::A(MainAction))
-        private Type _hudOverlayInterfaceType;
+        // Native HUD button icon prompt (N.Ne::a(h.hP, GameTime) -> h.hP::A(bool,bool) + A(KH, Vector3, float) + B())
+        public MethodInfo WorldRenderHudOverlayMethod { get; private set; } // N.Ne::a(h.hP, GameTime)
         private Type _renderContextType;
         private FieldInfo _renderCtxGrField;
         private MethodInfo _grGetHudMethod;
+        private MethodInfo _hudBegin3DMethod;
+        private MethodInfo _hudEnd3DMethod;
         private MethodInfo _hudDrawIcon3DMethod;
         private MethodInfo _hrGetInputManagerMethod;
         private MethodInfo _inputGetActiveDevicesMethod;
@@ -340,8 +342,7 @@ namespace OnRailed.Mods.TimeRewindWagon
                     _gameModelDrawMethod = hmType?.GetMethod("A", AnyInst, null, new[] { typeof(Matrix), grType, renderFlagsEnum }, null);
                 }
 
-                // Native interact button icon prompt resolution
-                _hudOverlayInterfaceType = _gameAsm.GetType("J.JZ", false);
+                // Native interact button icon prompt resolution (N.Ne::a(h.hP, GameTime) + k.ky.Bpm for shop preview)
                 _renderContextType = _gameAsm.GetType("k.ky", false);
                 if (_renderContextType != null)
                 {
@@ -351,7 +352,16 @@ namespace OnRailed.Mods.TimeRewindWagon
                 Type khType = _gameAsm.GetType("K.KH", false);
                 if (hudDrawerType != null && khType != null)
                 {
+                    _hudBegin3DMethod = hudDrawerType.GetMethod("A", AnyInst, null, new[] { typeof(bool), typeof(bool) }, null);
+                    _hudEnd3DMethod = hudDrawerType.GetMethod("B", AnyInst, null, Type.EmptyTypes, null);
                     _hudDrawIcon3DMethod = hudDrawerType.GetMethod("A", AnyInst, null, new[] { khType, typeof(Vector3), typeof(float) }, null);
+                    Type worldRenderType = _gameAsm.GetType("N.Ne", false);
+                    WorldRenderHudOverlayMethod = worldRenderType?.GetMethod(
+                        "a",
+                        AnyInst | BindingFlags.DeclaredOnly,
+                        null,
+                        new[] { hudDrawerType, typeof(GameTime) },
+                        null);
                 }
                 Type inputMgrType = _hrGetInputManagerMethod?.ReturnType ?? _gameAsm.GetType("i.ix", false);
                 if (inputMgrType != null)
@@ -1559,29 +1569,10 @@ namespace OnRailed.Mods.TimeRewindWagon
             return null;
         }
 
-        public MethodInfo ResolveWagonHudOverlayMethod(object nativeWagon)
+        public void DrawMainActionButtonPromptOnHud(object hud, object nativeWagon, float globalTime)
         {
-            if (nativeWagon == null || _renderContextType == null) return null;
-            Type t = nativeWagon.GetType();
-            if (_hudOverlayInterfaceType != null && _hudOverlayInterfaceType.IsAssignableFrom(t))
-            {
-                try
-                {
-                    InterfaceMapping map = t.GetInterfaceMap(_hudOverlayInterfaceType);
-                    if (map.TargetMethods != null && map.TargetMethods.Length == 1)
-                    {
-                        return map.TargetMethods[0];
-                    }
-                }
-                catch { }
-            }
-            return t.GetMethod("B", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { _renderContextType }, null);
-        }
-
-        public void DrawMainActionButtonPrompt(object renderCtx, object nativeWagon, float globalTime)
-        {
-            if (renderCtx == null || nativeWagon == null ||
-                _renderCtxGrField == null || _grGetHudMethod == null || _hudDrawIcon3DMethod == null ||
+            if (hud == null || nativeWagon == null ||
+                _hudBegin3DMethod == null || _hudEnd3DMethod == null || _hudDrawIcon3DMethod == null ||
                 _hrSingletonGetter == null || _hrGetInputManagerMethod == null ||
                 _deviceGetButtonIconMethod == null || _mainActionButtonEnumValue == null)
             {
@@ -1590,11 +1581,6 @@ namespace OnRailed.Mods.TimeRewindWagon
 
             try
             {
-                object gr = _renderCtxGrField.GetValue(renderCtx);
-                if (gr == null) return;
-                object hud = _grGetHudMethod.Invoke(gr, null);
-                if (hud == null) return;
-
                 object hr = _hrSingletonGetter.Invoke(null, null);
                 if (hr == null) return;
                 object inputMgr = _hrGetInputManagerMethod.Invoke(hr, null);
@@ -1628,7 +1614,15 @@ namespace OnRailed.Mods.TimeRewindWagon
                 Vector3 wp = GetWorldPos(nativeWagon);
                 float bob = 0.06f * (float)Math.Sin(globalTime * 6.0f);
                 Vector3 pos = new Vector3(wp.X, wp.Y, wp.Z + 1.85f + bob);
-                _hudDrawIcon3DMethod.Invoke(hud, new object[] { kh, pos, 1f });
+                _hudBegin3DMethod.Invoke(hud, new object[] { true, true });
+                try
+                {
+                    _hudDrawIcon3DMethod.Invoke(hud, new object[] { kh, pos, 1f });
+                }
+                finally
+                {
+                    _hudEnd3DMethod.Invoke(hud, null);
+                }
             }
             catch
             {
