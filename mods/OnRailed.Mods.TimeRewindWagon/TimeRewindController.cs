@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -84,6 +85,9 @@ namespace OnRailed.Mods.TimeRewindWagon
 
         // Client-side rewind interpolation targets (prevents local warp-back fighting)
         private readonly Dictionary<int, StreamedPlayerPose> _clientTargetPlayers = new Dictionary<int, StreamedPlayerPose>();
+        private readonly Dictionary<int, StreamedPlayerPose> _clientFinalPlayers = new Dictionary<int, StreamedPlayerPose>();
+        private readonly LqSlotKey[] _syncScratchKeys = new LqSlotKey[32];
+        private readonly MemoryStream _syncScratchStream = new MemoryStream(256);
         private float _clientTargetTrainProgress;
         private bool _hasClientRewindTarget;
 
@@ -92,7 +96,7 @@ namespace OnRailed.Mods.TimeRewindWagon
         public float CooldownRemaining => _cooldownRemaining;
         public float CooldownBoostRemaining => _cooldownBoostRemaining;
         public float PhaseElapsed => _phaseElapsed;
-        public bool IsInputLocked => _phase == RewindPhase.Solving || _phase == RewindPhase.Rewinding;
+        public bool IsInputLocked => _phase == RewindPhase.Solving || _phase == RewindPhase.Rewinding || _phase == RewindPhase.Finishing;
         public bool IsPostProcessActive => _phase == RewindPhase.Solving || _phase == RewindPhase.Rewinding || _phase == RewindPhase.Finishing;
         public bool ShouldPauseSimulation =>
             _phase == RewindPhase.Rewinding ||
@@ -139,6 +143,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             _network.OnPhaseReceived += HandleRemotePhasePacket;
             _network.OnRewindStreamReceived += HandleRemoteRewindStream;
             _network.OnClientActionReceived += HandleClientActionOnHost;
+            _network.OnFinalPlayerSyncReceived += HandleRemoteFinalPlayerSync;
 
             Instance = this;
 
@@ -175,6 +180,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             ApplyPatch(_bridge.LocoTickMethod, prefix: nameof(OnPauseableTickPrefix));
             ApplyPatch(_bridge.CraftWagonTickMethod, prefix: nameof(OnPauseableTickPrefix));
             ApplyPatch(_bridge.ParticleEmitterTickMethod, prefix: nameof(OnDebrisEmitterTickPrefix));
+            ApplyPatch(_bridge.PlayerTickMethod, prefix: nameof(OnPlayerTickPrefix));
             ApplyPatch(_bridge.PlayerBotUpdateMethod, prefix: nameof(OnPlayerBotUpdatePrefix));
             for (int i = 0; i < _bridge.AiUpdateMethods.Count; i++)
             {
@@ -185,11 +191,15 @@ namespace OnRailed.Mods.TimeRewindWagon
                 ApplyPatch(_bridge.AiBoolUpdateMethods[i], prefix: nameof(OnPauseableBoolTickPrefix));
             }
 
-            // 5. Native L.Lq / EntityManager lifecycle, dirty tracking & post-N.ND safe flush hook
+            // 5. Native L.Lq / EntityManager lifecycle, dirty tracking, physics/rail/net-sync guards & post-N.ND safe flush hook
             ApplyPatch(_lqBridge.EntityManagerAddMethod, postfix: nameof(OnEntityManagerAddPostfix));
             ApplyPatch(_lqBridge.EntityManagerRemoveMethod, prefix: nameof(OnEntityManagerRemovePrefix));
             ApplyPatch(_lqBridge.EntityTimelineDirtyMethod, postfix: nameof(OnEntityTimelineDirtyPostfix));
             ApplyPatch(_lqBridge.UpdateSystemTickMethod, postfix: nameof(OnUpdateSystemTickPostfix));
+            ApplyPatch(_lqBridge.PhysicsSystemTickMethod, prefix: nameof(OnPhysicsSystemTickPrefix));
+            ApplyPatch(_lqBridge.RailSystemTickMethod, prefix: nameof(OnRailSystemTickPrefix));
+            ApplyPatch(_lqBridge.NetReplSendMethod, prefix: nameof(OnNetReplSendPrefix));
+            ApplyPatch(_lqBridge.NetReplReceiveUpdateMethod, prefix: nameof(OnNetReplReceiveUpdatePrefix));
 
             _logger?.Info("TimeRewindController: Installed " + _patchHandles.Count + " scoped Low-Level Harmony patch(es).");
         }
@@ -227,6 +237,26 @@ namespace OnRailed.Mods.TimeRewindWagon
             ResetToIdle(clearHistory: true);
         }
 
+        /// <summary>
+        /// Ensures Client instances keep a valid <see cref="IWagonInstance"/> reference even though
+        /// vanilla N.ND skips WagonBase.OnTick (P.PL::A(Io)) on remote entities (DCs == true).
+        /// </summary>
+        public void EnsureWagonReference(IWagonInstance wagon)
+        {
+            if (wagon == null || wagon.Train == null) return;
+            if (_activeWagon == null || _activeWagonEntityId != wagon.EntityId)
+            {
+                _activeWagon = wagon;
+                _activeWagonEntityId = wagon.EntityId;
+                _activeNativeWagon = FindNativeWagonById(_activeWagonEntityId);
+                UpdateWagonFeedback(wagon);
+            }
+            else if (_activeNativeWagon == null || _bridge.IsEntityDisposed(_activeNativeWagon))
+            {
+                _activeNativeWagon = FindNativeWagonById(_activeWagonEntityId);
+            }
+        }
+
         public void UnregisterWagon(IWagonInstance wagon)
         {
             if (wagon == null || _activeWagon == null || wagon.EntityId == _activeWagonEntityId)
@@ -253,6 +283,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             _wasTrainCrashed = false;
             _hasClientRewindTarget = false;
             _clientTargetPlayers.Clear();
+            _clientFinalPlayers.Clear();
             _hasPendingHostTick = false;
             _pendingHostTickDt = 0f;
             _pendingHostWagon = null;
@@ -266,6 +297,12 @@ namespace OnRailed.Mods.TimeRewindWagon
 
         public void OnWagonTick(IWagonInstance self, IWorldContext world, GameTick tick)
         {
+            if (!_network.IsHostOrSingleplayer)
+            {
+                EnsureWagonReference(self);
+                return;
+            }
+
             float dt = Math.Max(0f, tick.DeltaSeconds);
             _globalTime += dt;
             _activeWagon = self;
@@ -281,6 +318,27 @@ namespace OnRailed.Mods.TimeRewindWagon
                 FreezeAllBots();
             }
 
+            UpdateBoostVisualState(dt);
+
+            if (_lqBridge.UpdateSystemTickMethod != null)
+            {
+                // Defer TickHost until N.ND::A(GameTime, GameTime) Postfix so EntityManager.Update (n.na::A)
+                // NEVER mutates N.ND's HashSet<lZ> while N.ND is iterating it!
+                _pendingHostWagon = self;
+                _pendingHostWorld = world;
+                _pendingHostTickDt += dt;
+                _hasPendingHostTick = true;
+            }
+            else
+            {
+                TickHost(self, world, dt);
+            }
+
+            UpdateWagonFeedback(self);
+        }
+
+        private void UpdateBoostVisualState(float dt)
+        {
             // Smooth horizontal float + horizontal Z-spin state during 3x cooldown boost
             bool boostVisualActive = _phase == RewindPhase.Idle &&
                                      _cooldownRemaining > 0f &&
@@ -306,29 +364,25 @@ namespace OnRailed.Mods.TimeRewindWagon
                     _boostSpinAngle = 0f;
                 }
             }
+        }
 
-            if (_network.IsHostOrSingleplayer)
+        private void TickClientFrame(float dt)
+        {
+            if (dt <= 0f) return;
+            if (dt > 0.1f) dt = 0.1f;
+
+            _globalTime += dt;
+            if ((_activeNativeWagon == null || _bridge.IsEntityDisposed(_activeNativeWagon)) && _activeWagonEntityId != 0)
             {
-                if (_lqBridge.UpdateSystemTickMethod != null)
-                {
-                    // Defer TickHost until N.ND::A(GameTime, GameTime) Postfix so EntityManager.Update (n.na::A)
-                    // NEVER mutates N.ND's HashSet<lZ> while N.ND is iterating it!
-                    _pendingHostWagon = self;
-                    _pendingHostWorld = world;
-                    _pendingHostTickDt += dt;
-                    _hasPendingHostTick = true;
-                }
-                else
-                {
-                    TickHost(self, world, dt);
-                }
-            }
-            else
-            {
-                TickClient(dt);
+                _activeNativeWagon = FindNativeWagonById(_activeWagonEntityId);
             }
 
-            UpdateWagonFeedback(self);
+            UpdateBoostVisualState(dt);
+            TickClient(dt);
+            if (_activeWagon != null)
+            {
+                UpdateWagonFeedback(_activeWagon);
+            }
         }
 
         private void ExecuteDeferredHostTick()
@@ -501,6 +555,7 @@ namespace OnRailed.Mods.TimeRewindWagon
                 if (_phaseElapsed >= RubiksCubeAnimator.RewindDurationSeconds)
                 {
                     _recorder.EndRewind();
+                    BroadcastAuthoritativeFinalPlayerStates(nativeTrain);
                     _derailedGraceRemaining = 0f;
                     _wasTrainCrashed = _bridge.IsTrainCrashed(nativeTrain);
                     _scrambleSeed = _nextScrambleSeed;
@@ -637,6 +692,27 @@ namespace OnRailed.Mods.TimeRewindWagon
                     }
                 }
             }
+            else if (_phase == RewindPhase.Finishing && _clientFinalPlayers.Count > 0)
+            {
+                // Hold snapped authoritative post-rewind pose throughout the Finishing circle contraction
+                // so Client-owned P.PK cannot drift or rubber-band before inputs unlock.
+                IList players = _bridge.GetWorldPlayers();
+                if (players != null)
+                {
+                    for (int i = 0; i < players.Count; i++)
+                    {
+                        object np = players[i];
+                        if (np == null) continue;
+                        int eid = _bridge.GetEntityId(np);
+                        if (_clientFinalPlayers.TryGetValue(eid, out StreamedPlayerPose snapped))
+                        {
+                            _bridge.StopPhysicsMotion(np);
+                            _bridge.SetLocalPos(np, snapped.Position);
+                            _bridge.SetRotation(np, new Vector3(0f, 0f, snapped.RotZ));
+                        }
+                    }
+                }
+            }
         }
 
         private void TransitionHostPhase(RewindPhase newPhase)
@@ -719,25 +795,227 @@ namespace OnRailed.Mods.TimeRewindWagon
             if (prev != RewindPhase.Solving && _phase == RewindPhase.Solving)
             {
                 _lastPlayedSolveStep = -1;
+                _clientFinalPlayers.Clear();
                 SetBgmPaused(true);
             }
             else if (prev != RewindPhase.Rewinding && _phase == RewindPhase.Rewinding)
             {
                 _lastPlayedSolveStep = -1;
+                _clientFinalPlayers.Clear();
+                _lqBridge.ClearNetReplDirty();
                 SetBgmPaused(true);
                 PlayRewindStartSe();
+                _logger?.Info("TimeRewind[Client]: Phase -> Rewinding (seq=" + _sequenceId + ").");
             }
             else if (prev != RewindPhase.Finishing && _phase == RewindPhase.Finishing)
             {
                 _hasClientRewindTarget = false;
                 _clientTargetPlayers.Clear();
                 PlayRewindEndSe();
+                _logger?.Info("TimeRewind[Client]: Phase -> Finishing (seq=" + _sequenceId + ", finalSnaps=" + _clientFinalPlayers.Count + ").");
             }
             else if (_phase == RewindPhase.Idle)
             {
                 _hasClientRewindTarget = false;
                 _clientTargetPlayers.Clear();
+                _clientFinalPlayers.Clear();
                 SetBgmPaused(false);
+            }
+
+            if (_activeWagon != null)
+            {
+                UpdateWagonFeedback(_activeWagon);
+            }
+        }
+
+        private void BroadcastAuthoritativeFinalPlayerStates(object nativeTrain)
+        {
+            if (!_network.IsConnected || !_network.IsHostOrSingleplayer) return;
+
+            IList players = _bridge.GetWorldPlayers();
+            if (players == null || players.Count == 0) return;
+
+            var records = new List<FinalPlayerStateRecord>(players.Count);
+            using (var bw = new BinaryWriter(_syncScratchStream, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                for (int i = 0; i < players.Count; i++)
+                {
+                    object np = players[i];
+                    if (np == null) continue;
+                    _bridge.StopPhysicsMotion(np);
+
+                    int eid = _bridge.GetEntityId(np);
+                    Vector3 pos = _bridge.GetLocalPos(np);
+                    float rotZ = _bridge.GetRotationZ(np);
+                    var slotList = new List<FinalPlayerSlotBytes>();
+
+                    if (_lqBridge.IsReady)
+                    {
+                        int count = _lqBridge.CollectSlots(np, _syncScratchKeys);
+                        LqSlotKey ownerSlot = _lqBridge.GetEntityOwnerSlot(np);
+                        for (int s = 0; s < count && s < 32; s++)
+                        {
+                            LqSlotKey key = _syncScratchKeys[s];
+                            if (!key.IsValid || (ownerSlot.IsValid && key.Equals(ownerSlot))) continue;
+                            if (!_lqBridge.SlotHasValue(key)) continue;
+
+                            try
+                            {
+                                _syncScratchStream.SetLength(0);
+                                _syncScratchStream.Position = 0;
+                                _lqBridge.WriteSlot(key, np, bw);
+                                bw.Flush();
+                                slotList.Add(new FinalPlayerSlotBytes
+                                {
+                                    SlotIndex = (byte)s,
+                                    Bytes = _syncScratchStream.ToArray()
+                                });
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+
+                    records.Add(new FinalPlayerStateRecord
+                    {
+                        EntityId = eid,
+                        Position = pos,
+                        RotZ = rotZ,
+                        Slots = slotList
+                    });
+                }
+            }
+
+            float trainProg = nativeTrain != null ? _bridge.GetTrainProgress(nativeTrain) : 0f;
+            _network.BroadcastFinalPlayerStates(_sequenceId, trainProg, records);
+        }
+
+        private void HandleRemoteFinalPlayerSync(FinalPlayerSyncPacket pkt)
+        {
+            if (_network.IsHostOrSingleplayer) return;
+            if (pkt.SequenceId != _sequenceId) return;
+
+            object nativeTrain = _bridge.GetPrimaryTrain();
+            if (nativeTrain != null && pkt.TrainProgress > 0f)
+            {
+                _bridge.SetTrainProgress(nativeTrain, pkt.TrainProgress, markNetworkDirty: false);
+                _bridge.RepositionTrainCarriages(nativeTrain);
+            }
+
+            _clientFinalPlayers.Clear();
+            IList players = _bridge.GetWorldPlayers();
+            if (players == null || pkt.Players == null)
+            {
+                _logger?.Warn("TimeRewind[Client]: HandleRemoteFinalPlayerSync skipped (worldPlayers=" + (players != null ? players.Count.ToString() : "null") + ").");
+                return;
+            }
+
+            // Drop any stale pre-rewind dirty flags on Client's N.NB before applying Host's authoritative final state
+            _lqBridge.ClearNetReplDirty();
+
+            const double ApplyTimeMs = 0.0;
+            int appliedCount = 0;
+            for (int r = 0; r < pkt.Players.Count; r++)
+            {
+                FinalPlayerStateRecord rec = pkt.Players[r];
+                object np = null;
+                for (int i = 0; i < players.Count; i++)
+                {
+                    if (players[i] != null && _bridge.GetEntityId(players[i]) == rec.EntityId)
+                    {
+                        np = players[i];
+                        break;
+                    }
+                }
+                if (np == null) continue;
+
+                _bridge.StopPhysicsMotion(np);
+
+                if (_lqBridge.IsReady && rec.Slots != null && rec.Slots.Count > 0)
+                {
+                    int count = _lqBridge.CollectSlots(np, _syncScratchKeys);
+                    LqSlotKey ownerSlot = _lqBridge.GetEntityOwnerSlot(np);
+                    LqSlotKey parentSlot = _lqBridge.GetSpatialParentSlot(np);
+                    int deferredSlotEntry = -1;
+
+                    bool prevBef = _lqBridge.GetShadowFlag(np);
+                    _lqBridge.SetShadowFlag(np, true);
+                    try
+                    {
+                        for (int s = 0; s < rec.Slots.Count; s++)
+                        {
+                            FinalPlayerSlotBytes sb = rec.Slots[s];
+                            if (sb.SlotIndex >= count || sb.Bytes == null || sb.Bytes.Length == 0) continue;
+                            LqSlotKey key = _syncScratchKeys[sb.SlotIndex];
+                            if (!key.IsValid || (ownerSlot.IsValid && key.Equals(ownerSlot))) continue;
+
+                            if (parentSlot.IsValid && key.Equals(parentSlot))
+                            {
+                                deferredSlotEntry = s;
+                                continue;
+                            }
+
+                            ApplySingleSlotAndMarkDirty(key, np, sb.Bytes, ApplyTimeMs);
+                        }
+
+                        if (deferredSlotEntry >= 0)
+                        {
+                            FinalPlayerSlotBytes sb = rec.Slots[deferredSlotEntry];
+                            LqSlotKey key = _syncScratchKeys[sb.SlotIndex];
+                            ApplySingleSlotAndMarkDirty(key, np, sb.Bytes, ApplyTimeMs);
+                        }
+                    }
+                    finally
+                    {
+                        _lqBridge.SetShadowFlag(np, prevBef);
+                    }
+                }
+
+                // Always snap exact local position & rotation and clear velocity after L.Lq restoration
+                _bridge.StopPhysicsMotion(np);
+                _bridge.SetLocalPos(np, rec.Position);
+                _bridge.SetRotation(np, new Vector3(0f, 0f, rec.RotZ));
+
+                // Re-mark all spatial/state slots dirty on Client-owned P.PK so vanilla N.NB immediately
+                // broadcasts the exact rewound pose/item back to Host once Finishing resumes outbound sync.
+                if (_lqBridge.IsReady)
+                {
+                    int count = _lqBridge.CollectSlots(np, _syncScratchKeys);
+                    LqSlotKey ownerSlot = _lqBridge.GetEntityOwnerSlot(np);
+                    for (int s = 0; s < count; s++)
+                    {
+                        LqSlotKey key = _syncScratchKeys[s];
+                        if (!key.IsValid || (ownerSlot.IsValid && key.Equals(ownerSlot))) continue;
+                        try { _lqBridge.MarkSlotDirty(key, np); } catch { }
+                    }
+                }
+
+                _clientFinalPlayers[rec.EntityId] = new StreamedPlayerPose
+                {
+                    EntityId = rec.EntityId,
+                    Position = rec.Position,
+                    RotZ = rec.RotZ
+                };
+                appliedCount++;
+            }
+
+            _logger?.Info("TimeRewind[Client]: Applied authoritative final player sync for " + appliedCount + "/" + pkt.Players.Count + " player(s) (trainProg=" + pkt.TrainProgress.ToString("F2") + ").");
+        }
+
+        private void ApplySingleSlotAndMarkDirty(LqSlotKey key, object entity, byte[] bytes, double timeMs)
+        {
+            try
+            {
+                using (var ms = new MemoryStream(bytes, writable: false))
+                using (var br = new BinaryReader(ms))
+                {
+                    _lqBridge.RestoreSlotSingle(key, entity, br, timeMs);
+                }
+                _lqBridge.MarkSlotDirty(key, entity);
+            }
+            catch
+            {
             }
         }
 
@@ -1281,6 +1559,78 @@ namespace OnRailed.Mods.TimeRewindWagon
             return true;
         }
 
+        private static bool OnPlayerTickPrefix(object __instance, object __0)
+        {
+            TimeRewindController ctrl = Instance;
+            if (ctrl == null) return true;
+            if (__0 != null)
+            {
+                ctrl._bridge.CaptureActiveContext(null, __0);
+            }
+            if (ctrl.ShouldPauseSimulation || ctrl._phase == RewindPhase.Finishing)
+            {
+                if (__instance != null)
+                {
+                    ctrl._bridge.StopPhysicsMotion(__instance);
+                }
+                return false;
+            }
+            return true;
+        }
+
+        private static bool OnPhysicsSystemTickPrefix()
+        {
+            TimeRewindController ctrl = Instance;
+            // Pause N.Nd (physics integration & collision impulses) during Rewinding/Solving/Finishing
+            // so rewound velocity slots and collision pushes never fight L.Lq position rollback on Host or Client!
+            if (ctrl != null && (ctrl.ShouldPauseSimulation || ctrl._phase == RewindPhase.Finishing))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool OnRailSystemTickPrefix()
+        {
+            TimeRewindController ctrl = Instance;
+            // Pause N.Nc (rail path connectivity graph) during Rewinding/Solving so rails being un-placed
+            // aren't immediately re-linked onto the train mid-rewind; N.Nc resumes cleanly in Finishing.
+            if (ctrl != null && ctrl.ShouldPauseSimulation)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool OnNetReplSendPrefix(object __instance)
+        {
+            TimeRewindController ctrl = Instance;
+            if (ctrl == null) return true;
+            ctrl._lqBridge.CaptureNetReplInstance(__instance);
+            // On Clients, pause outbound N.NB delta broadcasts during Solving/Rewinding so stale Client-owned
+            // player positions / ic.ayh edits never fight Host's authoritative rewind; resumes in Finishing after FinalPlayerSync.
+            if (!ctrl._network.IsHostOrSingleplayer &&
+                (ctrl._phase == RewindPhase.Solving || ctrl._phase == RewindPhase.Rewinding))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool OnNetReplReceiveUpdatePrefix(object __instance)
+        {
+            TimeRewindController ctrl = Instance;
+            if (ctrl == null) return true;
+            ctrl._lqBridge.CaptureNetReplInstance(__instance);
+            // On Host, ignore late/in-flight Client CLR entity state updates during Rewinding so Clients
+            // cannot overwrite Host's rewinding world or Client player pose mid-rewind.
+            if (ctrl._network.IsHostOrSingleplayer && ctrl._phase == RewindPhase.Rewinding)
+            {
+                return false;
+            }
+            return true;
+        }
+
         private static bool OnPlayerBotUpdatePrefix(object __instance)
         {
             TimeRewindController ctrl = Instance;
@@ -1346,12 +1696,29 @@ namespace OnRailed.Mods.TimeRewindWagon
             }
         }
 
-        private static void OnUpdateSystemTickPostfix()
+        private static void OnUpdateSystemTickPostfix(object __instance, GameTime __0)
         {
             TimeRewindController ctrl = Instance;
-            if (ctrl != null && ctrl._hasPendingHostTick)
+            if (ctrl == null) return;
+            if (__instance != null)
             {
-                ctrl.ExecuteDeferredHostTick();
+                object simCtx = ctrl._lqBridge.ExtractSimContextFromUpdateSystem(__instance);
+                if (simCtx != null)
+                {
+                    ctrl._bridge.CaptureActiveContext(null, simCtx);
+                }
+            }
+            if (ctrl._network.IsHostOrSingleplayer)
+            {
+                if (ctrl._hasPendingHostTick)
+                {
+                    ctrl.ExecuteDeferredHostTick();
+                }
+            }
+            else
+            {
+                float dt = __0 != null ? (float)__0.ElapsedGameTime.TotalSeconds : (1f / 60f);
+                ctrl.TickClientFrame(dt);
             }
         }
 

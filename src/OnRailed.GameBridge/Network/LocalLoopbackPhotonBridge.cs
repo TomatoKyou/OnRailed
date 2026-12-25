@@ -8,7 +8,6 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using HarmonyLib;
 using OnRailed.Api;
 using OnRailed.GameBridge.Symbols;
@@ -231,14 +230,17 @@ namespace OnRailed.GameBridge.Network
             }
 
             // Bypass Steam ticket / NameServer region ping on k.kq
-            MethodInfo kqConnect = kqType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(string), typeof(bool) }, null);
-            patched += PatchPrefix(harmony, kqConnect, nameof(KqConnectPrefix), Priority.Normal);
-
+            // IMPORTANT: Do NOT patch k.kq::A(string, bool) at Phase 2 (before H.HR singleton exists),
+            // because its body instantiates L.LK whose static .cctor calls new L.Lz(-1,-1) -> i.iZ..ctor() -> HR.A().F()!
+            // Instead, k.kq::A(string, bool) runs untouched and hits KqTicketPrefix + ConnectNameServerPrefix cleanly.
             MethodInfo kqTicket = kqType.GetMethod("B", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
             patched += PatchPrefix(harmony, kqTicket, nameof(KqTicketPrefix), Priority.Normal);
 
             MethodInfo kqPingRegions = kqType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Action<bool>) }, null);
             patched += PatchPrefix(harmony, kqPingRegions, nameof(KqPingRegionsPrefix), Priority.Normal);
+
+            MethodInfo kqGetRegion = kqType.GetMethod("I", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+            patched += PatchPrefix(harmony, kqGetRegion, nameof(KqGetRegionPrefix), Priority.Normal);
 
             _initialized = true;
             _state = StateConnectedToMaster;
@@ -333,22 +335,12 @@ namespace OnRailed.GameBridge.Network
 
         // ---- Harmony Prefixes on k.kq & a.aP ----
 
-        private static bool KqConnectPrefix(object __instance, ref Task<bool> __result)
+        private static bool KqGetRegionPrefix(object __instance, ref string __result)
         {
-            try
-            {
-                if (_kqRegionField != null && __instance != null)
-                {
-                    _kqRegionField.SetValue(__instance, "jp");
-                }
-            }
+            string cur = null;
+            try { cur = _kqRegionField?.GetValue(__instance) as string; }
             catch { }
-
-            lock (StateLock)
-            {
-                if (_state != StateInRoom) _state = StateConnectedToMaster;
-            }
-            __result = Task.FromResult(true);
+            __result = string.IsNullOrEmpty(cur) ? "jp" : cur;
             return false;
         }
 

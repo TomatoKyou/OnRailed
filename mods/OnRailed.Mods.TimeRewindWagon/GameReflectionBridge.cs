@@ -146,6 +146,7 @@ namespace OnRailed.Mods.TimeRewindWagon
         private FieldInfo _timerElapsedField;
 
         // Player (P.PK) & Spatial (M.Mc / j.jF)
+        public MethodInfo PlayerTickMethod { get; private set; }               // P.PK::A(Io)
         public MethodInfo PlayerMainActionMethod { get; private set; }         // P.PK::j(Io)
         public MethodInfo PlayerBotUpdateMethod { get; private set; }          // P.PK::l(Io)
         public MethodInfo SpatialParentSetterMethod { get; private set; }      // M.Mc::set_DCW(jb)
@@ -582,6 +583,10 @@ namespace OnRailed.Mods.TimeRewindWagon
             // Player / Bot / Bucket / Commodity
             if (PlayerType != null)
             {
+                if (SimContextType != null)
+                {
+                    PlayerTickMethod = PlayerType.GetMethod("A", AnyInst | BindingFlags.DeclaredOnly, null, new[] { SimContextType }, null);
+                }
                 _playerGetHeldMethod = PlayerType.GetMethod("BK", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
                 _physicsSetVelMethod = PlayerType.GetMethod("B", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Vector3) }, null);
                 _physicsSetAccelMethod = PlayerType.GetMethod("D", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Vector3) }, null);
@@ -1274,6 +1279,25 @@ namespace OnRailed.Mods.TimeRewindWagon
             if (rail == null || RailType == null || !RailType.IsInstanceOfType(rail)) return false;
             try { return _railLockedProp != null && Convert.ToBoolean(_railLockedProp.GetValue(rail, null)); }
             catch { return true; }
+        }
+
+        /// <summary>
+        /// Synchronizes non-L.Lq rail runtime links (DcW connected train) after L.Lq slots rewind.
+        /// Note: DcM must remain true on player-crafted tracks (only pre-built tracks have DcM=false).
+        /// </summary>
+        public void SyncRailStateAfterRewind(object entity)
+        {
+            if (entity == null || RailType == null || entity.GetType() != RailType) return;
+            try
+            {
+                bool isPlaced = _railIsPlacedProp != null && Convert.ToBoolean(_railIsPlacedProp.GetValue(entity, null));
+                bool isLocked = _railLockedProp != null && Convert.ToBoolean(_railLockedProp.GetValue(entity, null));
+                if (!isPlaced && !isLocked && _railTrainProp != null && _railTrainProp.GetValue(entity, null) != null)
+                {
+                    RailSetConnectedTrainMethod?.Invoke(entity, new object[] { null, false });
+                }
+            }
+            catch { }
         }
 
         public bool IsTrackableMovableItem(object obj, out bool isPermanentTool)

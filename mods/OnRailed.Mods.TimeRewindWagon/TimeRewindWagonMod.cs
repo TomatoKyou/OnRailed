@@ -234,7 +234,12 @@ namespace OnRailed.Mods.TimeRewindWagon
 
         public override void OnRenderParts(IWagonInstance self, IModelRenderer renderer)
         {
-            TimeRewindController.Instance?.OnRenderWagonParts(self, renderer);
+            TimeRewindController ctrl = TimeRewindController.Instance;
+            if (ctrl != null)
+            {
+                ctrl.EnsureWagonReference(self);
+                ctrl.OnRenderWagonParts(self, renderer);
+            }
         }
 
         public override void OnRemoved(IWagonInstance self)

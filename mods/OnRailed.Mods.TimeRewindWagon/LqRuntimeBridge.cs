@@ -41,6 +41,7 @@ namespace OnRailed.Mods.TimeRewindWagon
         private delegate bool SlotHasValueDelegate(int byi, int ayk);
         private delegate void WriteSlotDelegate(int byi, int ayk, object entity, BinaryWriter writer);
         private delegate void RestoreSlotSingleDelegate(int byi, int ayk, object entity, BinaryReader reader, double timeMs);
+        private delegate void MarkSlotDirtyDelegate(int byi, int ayk, object entity);
         private delegate LqSlotKey ReadLqFieldDelegate(object entity);
         private delegate LqSlotKey ReadLpOwnerSlotDelegate(object entity);
 
@@ -69,6 +70,15 @@ namespace OnRailed.Mods.TimeRewindWagon
         public MethodInfo EntityManagerRemoveMethod { get; private set; }   // n.na::A(int, bool)
         public MethodInfo EntityTimelineDirtyMethod { get; private set; }   // I.IX::A(Lq, bool, bool)
         public MethodInfo UpdateSystemTickMethod { get; private set; }      // N.ND::A(GameTime, GameTime)
+        public MethodInfo PhysicsSystemTickMethod { get; private set; }     // N.Nd::A(GameTime, GameTime)
+        public MethodInfo RailSystemTickMethod { get; private set; }        // N.Nc::A(GameTime, GameTime)
+        public MethodInfo NetReplSendMethod { get; private set; }           // N.NB::A(GameTime)
+        public MethodInfo NetReplReceiveUpdateMethod { get; private set; }  // N.NB::A(iP)
+
+        private FieldInfo _updateSystemIoField;                             // N.ND::ClM (I.Io)
+        private MethodInfo _netReplGetTimelineMethod;                       // N.NB::b() -> i.iJ
+        private MethodInfo _stateTimelineClearDirtyMethod;                  // i.iJ::A()
+        private volatile object _lastNetReplInstance;
 
         // EntityManager & EntityCreator accessors
         private FieldInfo _entityManagerField;             // j.jF::BEf (n.na)
@@ -110,6 +120,7 @@ namespace OnRailed.Mods.TimeRewindWagon
         private SlotHasValueDelegate _slotHasValue;
         private WriteSlotDelegate _writeSlot;
         private RestoreSlotSingleDelegate _restoreSlotSingle;
+        private MarkSlotDirtyDelegate _markSlotDirty;
         private ReadLqFieldDelegate _readSpatialRotSlot;
         private ReadLqFieldDelegate _readSpatialParentSlot;
         private ReadLpOwnerSlotDelegate _readEntityOwnerSlot;
@@ -208,30 +219,65 @@ namespace OnRailed.Mods.TimeRewindWagon
             _naUpdateMethod = FindMethod(EntityManagerType, "A", AnyInst, typeof(void), typeof(GameTime), typeof(GameTime));
 
             // N.ND (UpdateSystem) Postfix hook — runs L.Lq rewind/flush AFTER N.ND's HashSet<lZ> foreach finishes!
+            Type simCtxType = gb?.SimContextType ?? _gameAsm.GetType("I.Io", false);
             Type updateSystemType = _gameAsm.GetType("N.ND", false);
             if (updateSystemType != null)
             {
                 UpdateSystemTickMethod = FindMethod(updateSystemType, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void), typeof(GameTime), typeof(GameTime));
+                if (simCtxType != null)
+                {
+                    foreach (FieldInfo f in updateSystemType.GetFields(AnyInst | BindingFlags.DeclaredOnly))
+                    {
+                        if (f.FieldType == simCtxType) { _updateSystemIoField = f; break; }
+                    }
+                }
             }
             if (UpdateSystemTickMethod == null)
             {
                 // Structural fallback: find system class containing I.Io field + void A(GameTime, GameTime)
-                Type simCtxType = gb?.SimContextType ?? _gameAsm.GetType("I.Io", false);
                 foreach (Type t in _gameAsm.GetTypes())
                 {
                     if (!t.IsClass || t.IsAbstract || simCtxType == null) continue;
-                    bool hasIoField = false;
+                    FieldInfo ioField = null;
                     foreach (FieldInfo f in t.GetFields(AnyInst | BindingFlags.DeclaredOnly))
                     {
-                        if (f.FieldType == simCtxType) { hasIoField = true; break; }
+                        if (f.FieldType == simCtxType) { ioField = f; break; }
                     }
-                    if (!hasIoField) continue;
+                    if (ioField == null) continue;
                     MethodInfo tickM = FindMethod(t, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void), typeof(GameTime), typeof(GameTime));
                     if (tickM != null)
                     {
                         UpdateSystemTickMethod = tickM;
+                        _updateSystemIoField = ioField;
                         break;
                     }
+                }
+            }
+
+            // N.Nd (PhysicsSystem), N.Nc (RailGraphSystem), & N.NB (NetworkReplication) hooks for multiplayer rewind stability
+            Type physSysType = _gameAsm.GetType("N.Nd", false);
+            if (physSysType != null)
+            {
+                PhysicsSystemTickMethod = FindMethod(physSysType, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void), typeof(GameTime), typeof(GameTime));
+            }
+            Type railSysType = _gameAsm.GetType("N.Nc", false);
+            if (railSysType != null)
+            {
+                RailSystemTickMethod = FindMethod(railSysType, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void), typeof(GameTime), typeof(GameTime));
+            }
+            Type netReplType = _gameAsm.GetType("N.NB", false);
+            Type netMsgType = _gameAsm.GetType("i.iP", false);
+            if (netReplType != null)
+            {
+                NetReplSendMethod = FindMethod(netReplType, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void), typeof(GameTime));
+                if (netMsgType != null)
+                {
+                    NetReplReceiveUpdateMethod = FindMethod(netReplType, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void), netMsgType);
+                }
+                _netReplGetTimelineMethod = FindMethod(netReplType, "b", AnyInst | BindingFlags.DeclaredOnly, null);
+                if (_netReplGetTimelineMethod != null)
+                {
+                    _stateTimelineClearDirtyMethod = FindMethod(_netReplGetTimelineMethod.ReturnType, "A", AnyInst | BindingFlags.DeclaredOnly, typeof(void));
                 }
             }
 
@@ -282,6 +328,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             MethodInfo lqClearBufMethod = FindMethod(SyncedSlotType, "b", AnyInst, typeof(void));
             MethodInfo lqReadMethod = FindMethod(SyncedSlotType, "A", AnyInst, typeof(void), typeof(BinaryReader), typeof(double), typeof(bool));
             MethodInfo lqApplyMethod = FindMethod(SyncedSlotType, "a", AnyInst, typeof(bool), EntityBaseType, typeof(double));
+            MethodInfo lqMarkDirtyMethod = FindMethod(SyncedSlotType, "A", AnyInst, typeof(void), EntityBaseType);
 
             if (lqByiField == null || lqByIField == null || ieAykField == null || ieCtor == null || lqCtor == null ||
                 collectSyncedMethod == null || igCountField == null || igGetItemMethod == null ||
@@ -302,6 +349,10 @@ namespace OnRailed.Mods.TimeRewindWagon
             _writeSlot = CompileWriteSlot(EntityBaseType, SyncedSlotType, lqCtor, ieCtor, lqWriteMethod);
             _restoreSlotSingle = CompileRestoreSlotSingle(
                 EntityBaseType, SyncedSlotType, lqCtor, ieCtor, lqClearBufMethod, lqReadMethod, lqApplyMethod);
+            if (lqMarkDirtyMethod != null)
+            {
+                _markSlotDirty = CompileMarkSlotDirty(EntityBaseType, SyncedSlotType, lqCtor, ieCtor, lqMarkDirtyMethod);
+            }
 
             if (SpatialBaseType != null)
             {
@@ -325,7 +376,11 @@ namespace OnRailed.Mods.TimeRewindWagon
             IsReady = _collectSlots != null && _slotHasValue != null && _writeSlot != null && _restoreSlotSingle != null;
             _logger?.Info("LqRuntimeBridge: Initialized native L.Lq/i.iG/j.jc bridge (IsReady=" + IsReady +
                           ", jcTypes=" + _typeToId.Count + ", ixHook=" + (EntityTimelineDirtyMethod != null) +
-                          ", ndHook=" + (UpdateSystemTickMethod != null) + ").");
+                          ", ndHook=" + (UpdateSystemTickMethod != null) +
+                          ", physHook=" + (PhysicsSystemTickMethod != null) +
+                          ", railHook=" + (RailSystemTickMethod != null) +
+                          ", nbSendHook=" + (NetReplSendMethod != null) +
+                          ", nbRecvHook=" + (NetReplReceiveUpdateMethod != null) + ").");
         }
 
         private static MethodInfo FindMethod(Type type, string name, BindingFlags flags, Type requiredReturnType, params Type[] paramTypes)
@@ -565,9 +620,46 @@ namespace OnRailed.Mods.TimeRewindWagon
             il.Emit(OpCodes.Ldarg_S, (byte)4);
             il.Emit(OpCodes.Call, lqApply);
             il.Emit(OpCodes.Pop); // discard bool return
+
+            // 4. lq.b() -> clear the 3-slot history ring buffer & Cmu immediately after applying so synthetic
+            //    rewind timestamps NEVER linger in Cmt[0] and poison vanilla N.NB's real CLj interpolation!
+            il.Emit(OpCodes.Ldloca, lqLoc);
+            il.Emit(OpCodes.Call, lqClearBuf);
             il.Emit(OpCodes.Ret);
 
             return (RestoreSlotSingleDelegate)dm.CreateDelegate(typeof(RestoreSlotSingleDelegate));
+        }
+
+        private static MarkSlotDirtyDelegate CompileMarkSlotDirty(
+            Type jFType, Type lqType, ConstructorInfo lqCtor, ConstructorInfo ieCtor, MethodInfo lqMarkDirty)
+        {
+            var dm = new DynamicMethod(
+                "OnRailed_LqMarkDirty",
+                typeof(void),
+                new[] { typeof(int), typeof(int), typeof(object) },
+                typeof(LqRuntimeBridge).Module,
+                skipVisibility: true);
+
+            ILGenerator il = dm.GetILGenerator();
+            LocalBuilder lqLoc = il.DeclareLocal(lqType);
+
+            // lq = new Lq(byi - 1, new iE(ayk))
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Newobj, ieCtor);
+            il.Emit(OpCodes.Newobj, lqCtor);
+            il.Emit(OpCodes.Stloc, lqLoc);
+
+            // lq.A((jF)entity) -> marks slot dirty in entity's I.IX timeline for N.NB replication
+            il.Emit(OpCodes.Ldloca, lqLoc);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Castclass, jFType);
+            il.Emit(OpCodes.Call, lqMarkDirty);
+            il.Emit(OpCodes.Ret);
+
+            return (MarkSlotDirtyDelegate)dm.CreateDelegate(typeof(MarkSlotDirtyDelegate));
         }
 
         private static ReadLqFieldDelegate CompileReadLqField(
@@ -713,10 +805,44 @@ namespace OnRailed.Mods.TimeRewindWagon
             catch { return true; }
         }
 
+        public bool GetShadowFlag(object entity)
+        {
+            if (entity == null || _entityShadowField == null) return false;
+            try { return (bool)_entityShadowField.GetValue(entity); }
+            catch { return false; }
+        }
+
         public void SetShadowFlag(object entity, bool isShadow)
         {
             if (entity == null || _entityShadowField == null) return;
             try { _entityShadowField.SetValue(entity, isShadow); } catch { }
+        }
+
+        public object ExtractSimContextFromUpdateSystem(object ndInstance)
+        {
+            if (ndInstance == null || _updateSystemIoField == null) return null;
+            try { return _updateSystemIoField.GetValue(ndInstance); }
+            catch { return null; }
+        }
+
+        public void CaptureNetReplInstance(object nbInstance)
+        {
+            if (nbInstance != null) _lastNetReplInstance = nbInstance;
+        }
+
+        public void ClearNetReplDirty()
+        {
+            object nb = _lastNetReplInstance;
+            if (nb == null || _netReplGetTimelineMethod == null || _stateTimelineClearDirtyMethod == null) return;
+            try
+            {
+                object timeline = _netReplGetTimelineMethod.Invoke(nb, null);
+                if (timeline != null)
+                {
+                    _stateTimelineClearDirtyMethod.Invoke(timeline, null);
+                }
+            }
+            catch { }
         }
 
         public void SetRemoteFlag(object entity, bool isRemote)
@@ -823,6 +949,12 @@ namespace OnRailed.Mods.TimeRewindWagon
         {
             if (!IsReady || !key.IsValid) return;
             _restoreSlotSingle(key.Byi, key.Ayk, entity, reader, timeMs);
+        }
+
+        public void MarkSlotDirty(LqSlotKey key, object entity)
+        {
+            if (!IsReady || !key.IsValid || entity == null || _markSlotDirty == null) return;
+            _markSlotDirty(key.Byi, key.Ayk, entity);
         }
 
         public LqSlotKey GetSpatialRotationSlot(object entity)

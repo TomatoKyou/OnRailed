@@ -35,6 +35,7 @@ namespace OnRailed.GameBridge.Modifiers
         internal static int LastRepositionGuardSiteCount => _repositionGuardSiteCount;
         private static Dictionary<Type, string> _modeTypeToName;
         private static FieldInfo _savedCarriagesField;
+        private static FieldInfo _trainProgressField;
         private static MethodInfo _getCarriages;
         private static MethodInfo _appendCarriage;
         private static MethodInfo _removeCarriage;
@@ -63,6 +64,7 @@ namespace OnRailed.GameBridge.Modifiers
             _gameModeEnumType = trainType.Assembly.GetType("GameEngine.GameMode", throwOnError: false);
             _modeTypeToName = BuildGameModeTypeLookup(trainType.Assembly, _gameModeEnumType);
             _savedCarriagesField = trainType.GetField("CHu", BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            _trainProgressField = trainType.GetField("CHo", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             _appendCarriage = trainType.GetMethod("a", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { wagonBaseType }, null);
             _removeCarriage = trainType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { wagonBaseType }, null);
             _fillInitialCommodities = wagonBaseType.GetMethod("aY", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
@@ -198,6 +200,29 @@ namespace OnRailed.GameBridge.Modifiers
                 }
             }
 
+            // Unify Host & Client to rear-overhang placement for 5+ carriage starting trains:
+            // Host naturally keeps CHo at the front of the initial rail runway (extra wagons overhang behind rail 0),
+            // whereas vanilla's Client CHD deserializer (m.mF/A::A(jF, float)) clamps CHo up to >= aT(), pushing
+            // the train forward and causing Host/Client desync. Restore Host's exact CHo on Client instead.
+            Type entityBaseForSync = symbols.ResolveType(SymbolKeys.Types.EntityBase);
+            MethodInfo clientProgressSetter = FindClientProgressSyncSetter(trainType, entityBaseForSync);
+            if (clientProgressSetter != null && _trainProgressField != null)
+            {
+                MethodInfo unclampPostfix = typeof(StartingTrainHooks).GetMethod(
+                    nameof(UnclampClientTrainProgressPostfix),
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                if (MethodLookup.TryPatch(
+                    harmony,
+                    clientProgressSetter,
+                    prefix: null,
+                    postfix: new HarmonyMethod(unclampPostfix),
+                    logger,
+                    "M5StartingTrain: " + clientProgressSetter.DeclaringType.FullName + "::" + clientProgressSetter.Name + "(jF, Single) [allow Client rear-overhang CHo < aT()]"))
+                {
+                    patched++;
+                }
+            }
+
             if (patched > 0)
             {
                 logger?.Info("StartingTrainHooks: Installed " + patched + " starting-train hook(s) (mapped " + _modeTypeToName.Count + " GameMode types).");
@@ -296,6 +321,46 @@ namespace OnRailed.GameBridge.Modifiers
 
             _repositionGuardSiteCount = guarded;
             return output;
+        }
+
+        private static MethodInfo FindClientProgressSyncSetter(Type trainType, Type entityBaseType)
+        {
+            if (trainType == null || entityBaseType == null) return null;
+            const BindingFlags AnyInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (Type nt in trainType.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                foreach (MethodInfo mi in nt.GetMethods(AnyInst | BindingFlags.DeclaredOnly))
+                {
+                    if (mi.ReturnType != typeof(void)) continue;
+                    ParameterInfo[] ps = mi.GetParameters();
+                    if (ps.Length == 2 && ps[0].ParameterType == entityBaseType && ps[1].ParameterType == typeof(float))
+                    {
+                        int bodyLen = mi.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0;
+                        if (bodyLen >= 25)
+                        {
+                            return mi;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static void UnclampClientTrainProgressPostfix(object __0, float __1, bool __runOriginal)
+        {
+            if (!__runOriginal || __0 == null || _trainProgressField == null) return;
+            if (float.IsNaN(__1) || float.IsInfinity(__1) || __1 < 0f) return;
+            try
+            {
+                float cur = (float)_trainProgressField.GetValue(__0);
+                if (cur > __1)
+                {
+                    _trainProgressField.SetValue(__0, __1);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static bool GuardTrainStatsTickPrefix(object __instance)

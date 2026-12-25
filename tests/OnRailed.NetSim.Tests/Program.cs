@@ -1115,7 +1115,7 @@ namespace OnRailed.NetSim.Tests
                     SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(session, unrailedPc, pcBytes, logger: null);
 
                     int count = StartingTrainHooks.Install(harmony, session, symbols, logger: null);
-                    Assert(count >= 6, "Expected >= 6 StartingTrain + TrainGuard patches installed, got " + count);
+                    Assert(count >= 7, "Expected >= 7 StartingTrain + TrainGuard + Client CHD rear-overhang patches installed, got " + count);
                     Assert(StartingTrainHooks.LastRepositionGuardSiteCount == 3,
                         "Expected 3 null-SimContext rail-traversal sites guarded in m.mF::a(Io), got " + StartingTrainHooks.LastRepositionGuardSiteCount);
                 }

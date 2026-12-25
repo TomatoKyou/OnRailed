@@ -114,7 +114,16 @@ namespace OnRailed.Mods.TimeRewindWagon
         private float _trainRewindSpanSeconds;
         private int _rewindTickCursor;
         private int _trainRewindTickCursor;
-        private double _syntheticApplyTimeMs = 1_000_000.0;
+
+        // Rewind diagnostic counters (logged once at EndRewind for instant verification)
+        private int _dbgCreatedUndone;
+        private int _dbgDestroyedRecreated;
+        private int _dbgDiscreteEntities;
+        private int _dbgDiscreteSlots;
+        private int _dbgInterpSlots;
+        private int _dbgSlotErrors;
+        private string _dbgFirstSlotError;
+        private string _dbgStartPlayers;
 
         public bool IsApplyingRewind => _isRewinding;
         public bool IsFrozen
@@ -685,9 +694,18 @@ namespace OnRailed.Mods.TimeRewindWagon
                 }
             }
 
+            _dbgCreatedUndone = 0;
+            _dbgDestroyedRecreated = 0;
+            _dbgDiscreteEntities = 0;
+            _dbgDiscreteSlots = 0;
+            _dbgInterpSlots = 0;
+            _dbgSlotErrors = 0;
+            _dbgFirstSlotError = null;
+            _dbgStartPlayers = FormatCurrentPlayersSummary();
+
             _logger?.Info("LqTimelineRecorder: BeginRewind worldSpan=" + _rewindSpanSeconds.ToString("F2") +
                           "s trainSpan=" + _trainRewindSpanSeconds.ToString("F2") +
-                          "s across " + _ticks.Count + " L.Lq delta tick(s) (" + _tracked.Count + " tracked entities).");
+                          "s across " + _ticks.Count + " L.Lq delta tick(s) (" + _tracked.Count + " tracked entities, players=" + _dbgStartPlayers + ").");
         }
 
         public void ApplyRewindStep(
@@ -706,7 +724,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             if (em == null) return;
 
             float targetClock = _rewindStartClock - RubiksCubeAnimator.Clamp01(progress01) * _rewindSpanSeconds;
-            _syntheticApplyTimeMs += 16.0;
+            const double ApplyTimeMs = 0.0;
 
             _scratchAppliedSlots.Clear();
             _scratchStepRecreated.Clear();
@@ -719,7 +737,7 @@ namespace OnRailed.Mods.TimeRewindWagon
             if (_needInitialSnapFromFreeze)
             {
                 _needInitialSnapFromFreeze = false;
-                SnapFrozenProtectedEntities(em, _syntheticApplyTimeMs);
+                SnapFrozenProtectedEntities(em, ApplyTimeMs);
             }
 
             bool anyEntityLifecycleChanged = false;
@@ -748,6 +766,7 @@ namespace OnRailed.Mods.TimeRewindWagon
                         {
                             DetachSurvivingChildren(ent);
                             _lq.DestroyEntity(ent);
+                            _dbgCreatedUndone++;
                             anyEntityLifecycleChanged = true;
                         }
                     }
@@ -773,6 +792,7 @@ namespace OnRailed.Mods.TimeRewindWagon
                             _scratchStepRecreated.Add(rec);
                             _scratchRecreatedObjs.Add(recreated);
                             _scratchRecreatedIdSet.Add(rec.EntityId);
+                            _dbgDestroyedRecreated++;
                             anyEntityLifecycleChanged = true;
 
                             if (!_tracked.TryGetValue(rec.EntityId, out TrackedEntityState st))
@@ -843,20 +863,22 @@ namespace OnRailed.Mods.TimeRewindWagon
 
                 if (slotsToApply != null)
                 {
-                    ApplyAllSlotsToEntity(ent, slotsToApply, _syntheticApplyTimeMs);
+                    ApplyAllSlotsToEntity(ent, slotsToApply, ApplyTimeMs);
                 }
 
                 // Finish native revival (exact equivalent of N.NA save-load post-step)
                 _lq.SetRemoteFlag(ent, false);
                 _lq.SetShadowFlag(ent, false);
                 _lq.InitializeRecreatedOwnership(ent);
+                _bridge.SyncRailStateAfterRewind(ent);
                 RefreshResourceModelIfIntact(ent);
+                MarkAllNonOwnerSlotsDirty(ent);
             }
 
             // Pass 2: Apply exact stepped-back L.Lq slots on modified existing entities (skip already-populated recreated ones)
             if (_scratchAppliedSlots.Count > 0)
             {
-                ApplyDiscreteChangedSlots(em, _syntheticApplyTimeMs);
+                ApplyDiscreteChangedSlots(em, ApplyTimeMs);
             }
 
             // Pass 3: 60 FPS smooth float interpolation & reverse debris reassembly between _ticks[_rewindTickCursor] and _ticks[_rewindTickCursor + 1]
@@ -870,7 +892,7 @@ namespace OnRailed.Mods.TimeRewindWagon
                 float span = nextTickRef.Clock - prevTickRef.Clock;
                 interpAlpha = span > 1e-5f ? RubiksCubeAnimator.Clamp01((targetClock - prevTickRef.Clock) / span) : 0f;
 
-                ApplySmoothFloatInterpolation(em, nextTickRef, interpAlpha, _syntheticApplyTimeMs);
+                ApplySmoothFloatInterpolation(em, nextTickRef, interpAlpha, ApplyTimeMs);
                 outTrainProgress = RubiksCubeAnimator.Lerp(prevTickRef.TrainProgress, nextTickRef.TrainProgress, interpAlpha);
             }
             else
@@ -1021,7 +1043,17 @@ namespace OnRailed.Mods.TimeRewindWagon
             }
 
             _logger?.Info("LqTimelineRecorder: EndRewind committed new present at clock=" + _clock.ToString("F2") +
-                          "s (" + _ticks.Count + " history ticks retained).");
+                          "s (" + _ticks.Count + " history ticks retained; undoneCreated=" + _dbgCreatedUndone +
+                          ", recreatedDestroyed=" + _dbgDestroyedRecreated +
+                          ", discreteEnts=" + _dbgDiscreteEntities +
+                          ", discreteSlots=" + _dbgDiscreteSlots +
+                          ", interpSlots=" + _dbgInterpSlots +
+                          ", slotErrors=" + _dbgSlotErrors +
+                          ", players=" + FormatCurrentPlayersSummary() + ").");
+            if (_dbgFirstSlotError != null)
+            {
+                _logger?.Warn("LqTimelineRecorder: First slot error during rewind: " + _dbgFirstSlotError);
+            }
         }
 
         // ---- Entity Recreation & L.Lq Application Helpers ----
@@ -1085,24 +1117,33 @@ namespace OnRailed.Mods.TimeRewindWagon
             LqSlotKey parentSlot = _lq.GetSpatialParentSlot(entity);
             int deferredParentIdx = -1;
 
-            int limit = Math.Min(count, slots.Length);
-            for (int s = 0; s < limit; s++)
+            bool prevBef = _lq.GetShadowFlag(entity);
+            _lq.SetShadowFlag(entity, true);
+            try
             {
-                LqSlotKey key = _scratchKeys[s];
-                if (!key.IsValid || slots[s] == null) continue;
-                if (ownerSlot.IsValid && key.Equals(ownerSlot)) continue;
-                if (parentSlot.IsValid && key.Equals(parentSlot))
+                int limit = Math.Min(count, slots.Length);
+                for (int s = 0; s < limit; s++)
                 {
-                    deferredParentIdx = s;
-                    continue;
+                    LqSlotKey key = _scratchKeys[s];
+                    if (!key.IsValid || slots[s] == null) continue;
+                    if (ownerSlot.IsValid && key.Equals(ownerSlot)) continue;
+                    if (parentSlot.IsValid && key.Equals(parentSlot))
+                    {
+                        deferredParentIdx = s;
+                        continue;
+                    }
+
+                    ApplySlotBytesSafe(key, entity, slots[s], timeMs);
                 }
 
-                ApplySlotBytesSafe(key, entity, slots[s], timeMs);
+                if (deferredParentIdx >= 0 && slots[deferredParentIdx] != null)
+                {
+                    ApplySlotBytesSafe(_scratchKeys[deferredParentIdx], entity, slots[deferredParentIdx], timeMs);
+                }
             }
-
-            if (deferredParentIdx >= 0 && slots[deferredParentIdx] != null)
+            finally
             {
-                ApplySlotBytesSafe(_scratchKeys[deferredParentIdx], entity, slots[deferredParentIdx], timeMs);
+                _lq.SetShadowFlag(entity, prevBef);
             }
         }
 
@@ -1123,31 +1164,47 @@ namespace OnRailed.Mods.TimeRewindWagon
                 LqSlotKey ownerSlot = _lq.GetEntityOwnerSlot(ent);
                 LqSlotKey parentSlot = _lq.GetSpatialParentSlot(ent);
                 int deferredParentIdx = -1;
+                _dbgDiscreteEntities++;
 
-                int limit = Math.Min(count, st.CursorSlots.Length);
-                for (int s = 0; s < limit; s++)
+                // Temporarily enable shadow mode (BEF=true) so Host-side authoritative guards like
+                // o.or::A(jF) and o.or::a(byte) (which reject DCW/orientation edits when DCq && !BEF)
+                // allow un-placing rails & restoring states cleanly just like native save/replay deserialization.
+                bool prevBef = _lq.GetShadowFlag(ent);
+                _lq.SetShadowFlag(ent, true);
+                try
                 {
-                    long uid = ((long)entityId << 8) | (uint)s;
-                    if (!_scratchAppliedSlots.Contains(uid)) continue;
-
-                    LqSlotKey key = _scratchKeys[s];
-                    if (!key.IsValid || st.CursorSlots[s] == null) continue;
-                    if (ownerSlot.IsValid && key.Equals(ownerSlot)) continue;
-
-                    if (parentSlot.IsValid && key.Equals(parentSlot))
+                    int limit = Math.Min(count, st.CursorSlots.Length);
+                    for (int s = 0; s < limit; s++)
                     {
-                        deferredParentIdx = s;
-                        continue;
+                        long uid = ((long)entityId << 8) | (uint)s;
+                        if (!_scratchAppliedSlots.Contains(uid)) continue;
+
+                        LqSlotKey key = _scratchKeys[s];
+                        if (!key.IsValid || st.CursorSlots[s] == null) continue;
+                        if (ownerSlot.IsValid && key.Equals(ownerSlot)) continue;
+
+                        if (parentSlot.IsValid && key.Equals(parentSlot))
+                        {
+                            deferredParentIdx = s;
+                            continue;
+                        }
+
+                        ApplySlotBytesSafe(key, ent, st.CursorSlots[s], timeMs);
+                        _dbgDiscreteSlots++;
                     }
 
-                    ApplySlotBytesSafe(key, ent, st.CursorSlots[s], timeMs);
+                    if (deferredParentIdx >= 0 && st.CursorSlots[deferredParentIdx] != null)
+                    {
+                        ApplySlotBytesSafe(_scratchKeys[deferredParentIdx], ent, st.CursorSlots[deferredParentIdx], timeMs);
+                        _dbgDiscreteSlots++;
+                    }
                 }
-
-                if (deferredParentIdx >= 0 && st.CursorSlots[deferredParentIdx] != null)
+                finally
                 {
-                    ApplySlotBytesSafe(_scratchKeys[deferredParentIdx], ent, st.CursorSlots[deferredParentIdx], timeMs);
+                    _lq.SetShadowFlag(ent, prevBef);
                 }
 
+                _bridge.SyncRailStateAfterRewind(ent);
                 RefreshResourceModelIfIntact(ent);
             }
         }
@@ -1214,6 +1271,7 @@ namespace OnRailed.Mods.TimeRewindWagon
                 _floatInterpBuf[3] = fb[3];
 
                 ApplySlotBytesSafe(key, ent, _floatInterpBuf, timeMs);
+                _dbgInterpSlots++;
                 _lastInterpolatedSlots.Add(((long)d.EntityId << 8) | d.SlotIndex);
             }
         }
@@ -1229,10 +1287,49 @@ namespace OnRailed.Mods.TimeRewindWagon
                     _lq.RestoreSlotSingle(key, entity, br, timeMs);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Individual slot deserialization errors never abort the rewind pass
+                _dbgSlotErrors++;
+                if (_dbgFirstSlotError == null)
+                {
+                    _dbgFirstSlotError = (entity != null ? entity.GetType().FullName : "null") +
+                                         " slot(Byi=" + key.Byi + ",Ayk=" + key.Ayk + "): " + ex.GetType().Name + ": " + ex.Message;
+                }
             }
+        }
+
+        private void MarkAllNonOwnerSlotsDirty(object entity)
+        {
+            if (entity == null || !_lq.IsReady) return;
+            int count = _lq.CollectSlots(entity, _scratchKeys);
+            if (count <= 0) return;
+            LqSlotKey ownerSlot = _lq.GetEntityOwnerSlot(entity);
+            for (int s = 0; s < count; s++)
+            {
+                LqSlotKey key = _scratchKeys[s];
+                if (!key.IsValid || (ownerSlot.IsValid && key.Equals(ownerSlot))) continue;
+                try { _lq.MarkSlotDirty(key, entity); } catch { }
+            }
+        }
+
+        private string FormatCurrentPlayersSummary()
+        {
+            IList players = _bridge.GetWorldPlayers();
+            if (players == null || players.Count == 0) return "none";
+            var sb = new StringBuilder();
+            for (int i = 0; i < players.Count; i++)
+            {
+                object np = players[i];
+                if (np == null) continue;
+                if (sb.Length > 0) sb.Append(", ");
+                int id = _bridge.GetEntityId(np);
+                Vector3 p = _bridge.GetLocalPos(np);
+                float rz = _bridge.GetRotationZ(np);
+                sb.Append('#').Append(id).Append('(')
+                  .Append(p.X.ToString("F1")).Append(',').Append(p.Y.ToString("F1"))
+                  .Append(",rz=").Append(rz.ToString("F2")).Append(')');
+            }
+            return sb.ToString();
         }
 
         private static DebrisParticleFrame[] FindWagonDebris(List<WagonDebrisSnapshot> list, int wagonEntityId)
