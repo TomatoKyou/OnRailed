@@ -735,8 +735,11 @@ namespace OnRailed.GameBridge.Entities
 
         public IReadOnlyList<IWorldEntity> QueryDroppedItemsInRadius(Float3 center, float radius)
         {
+            HashSet<object> excluded = CollectHeldOrStoredNativeItems();
             return QueryEntitiesFiltered(center, radius, (kind, native) =>
-                kind == WorldEntityKind.DroppedItem && !ModdedEntityRuntimeBridge.HasParent(native));
+                kind == WorldEntityKind.DroppedItem &&
+                !ModdedEntityRuntimeBridge.HasParent(native) &&
+                !excluded.Contains(native));
         }
 
         public IReadOnlyList<IWorldEntity> QueryAnimalsInRadius(Float3 center, float radius)
@@ -778,10 +781,16 @@ namespace OnRailed.GameBridge.Entities
                 return new ReadOnlyCollection<IWorldEntity>(results);
             }
 
+            float rSq = radius * radius;
             var seen = new HashSet<object>();
             Action<object> collector = obj =>
             {
                 if (obj == null || !seen.Add(obj)) return;
+                if (ModdedEntityRuntimeBridge.IsEntityDisposed(obj)) return;
+                Float3 pos = ModdedEntityRuntimeBridge.GetEntityWorldPosition(obj);
+                float dx = pos.X - center.X;
+                float dy = pos.Y - center.Y;
+                if (dx * dx + dy * dy > rSq) return;
                 WorldEntityKind kind = ClassifyEntityKind(obj, out ResourceId defId);
                 if (filter == null || filter(kind, obj))
                 {
@@ -817,6 +826,54 @@ namespace OnRailed.GameBridge.Entities
         }
 
         private static bool CollectPredicateHelper() => false;
+
+        private HashSet<object> CollectHeldOrStoredNativeItems()
+        {
+            var excluded = new HashSet<object>();
+            IReadOnlyList<IPlayer> players = Players;
+            for (int i = 0; i < players.Count; i++)
+            {
+                if (players[i] is GamePlayerWrapper pw)
+                {
+                    AddEntitySubtree(pw.GetNativeHeldItem(), excluded);
+                    AddChildrenSubtree(pw.NativePlayer, excluded);
+                }
+            }
+            IReadOnlyList<ITrain> trains = Trains;
+            for (int i = 0; i < trains.Count; i++)
+            {
+                IReadOnlyList<IWagonInstance> carriages = trains[i].Carriages;
+                for (int j = 0; j < carriages.Count; j++)
+                {
+                    if (carriages[j] is GameWagonWrapper gw)
+                    {
+                        AddChildrenSubtree(gw.NativeWagon, excluded);
+                    }
+                }
+            }
+            return excluded;
+        }
+
+        private static void AddEntitySubtree(object entity, HashSet<object> set)
+        {
+            if (entity == null || !set.Add(entity)) return;
+            AddChildrenSubtree(entity, set);
+        }
+
+        private static void AddChildrenSubtree(object parent, HashSet<object> set)
+        {
+            if (parent == null) return;
+            IList children = ModdedEntityRuntimeBridge.GetChildrenList(parent);
+            if (children == null) return;
+            for (int i = 0; i < children.Count; i++)
+            {
+                object child = children[i];
+                if (child != null && set.Add(child))
+                {
+                    AddChildrenSubtree(child, set);
+                }
+            }
+        }
 
         private static WorldEntityKind ClassifyEntityKind(object entity, out ResourceId defId)
         {
@@ -874,12 +931,14 @@ namespace OnRailed.GameBridge.Entities
             if (float.IsNaN(pullSpeed) || float.IsInfinity(pullSpeed) || pullSpeed < 0f)
                 throw new ArgumentOutOfRangeException(nameof(pullSpeed));
 
+            HashSet<object> excluded = CollectHeldOrStoredNativeItems();
             IReadOnlyList<IWorldEntity> entities = QueryEntitiesInRadius(targetCenter, radius);
             int pulled = 0;
             for (int i = 0; i < entities.Count; i++)
             {
                 IWorldEntity ent = entities[i];
                 if (ent.IsHeldOrStored || ent.Kind == WorldEntityKind.Wagon || ent.Kind == WorldEntityKind.Player) continue;
+                if (ent is GameWorldEntityWrapper gew && excluded.Contains(gew.NativeEntity)) continue;
                 Float3 pos = ent.WorldPosition;
                 float dx = targetCenter.X - pos.X;
                 float dy = targetCenter.Y - pos.Y;

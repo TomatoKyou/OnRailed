@@ -264,17 +264,21 @@ namespace OnRailed.GameBridge.Entities
             }
         }
 
+        internal object GetNativeHeldItem()
+        {
+            if (_getHeldItemMethod == null) return null;
+            try
+            {
+                return _getHeldItemMethod.Invoke(_native, null);
+            }
+            catch { return null; }
+        }
+
         public IItemStack HeldItem
         {
             get
             {
-                if (_getHeldItemMethod == null) return GameItemStackWrapper.Empty;
-                try
-                {
-                    object held = _getHeldItemMethod.Invoke(_native, null);
-                    return GameItemStackWrapper.Wrap(held);
-                }
-                catch { return GameItemStackWrapper.Empty; }
+                return GameItemStackWrapper.Wrap(GetNativeHeldItem());
             }
         }
 
