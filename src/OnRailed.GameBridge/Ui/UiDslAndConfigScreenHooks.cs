@@ -263,7 +263,7 @@ namespace OnRailed.GameBridge.Ui
                 long curL = entry.BoxedValue is int iv ? iv : 0L;
                 long defL = entry.BoxedDefaultValue is int dv ? dv : 0L;
                 long maxVal = Math.Max(100L, Math.Max(Math.Abs(curL) * 2L, Math.Abs(defL) * 2L));
-                maxSlider = (int)Math.Min(1000000L, Math.Max(100L, maxVal));
+                maxSlider = (int)Math.Min((long)ModConfigUiGenerator.MaxSliderRawValue, Math.Max(100L, maxVal));
                 initialSlider = (int)Math.Max(0L, Math.Min(maxSlider, curL));
             }
             else
@@ -273,9 +273,9 @@ namespace OnRailed.GameBridge.Ui
                 if (double.IsNaN(curD) || double.IsInfinity(curD)) curD = 0.0;
                 if (double.IsNaN(defD) || double.IsInfinity(defD)) defD = 1.0;
 
-                double maxScaled = Math.Ceiling(Math.Max(Math.Abs(curD), Math.Abs(defD)) * 200.0);
-                maxSlider = (int)Math.Min(1000000.0, Math.Max(200.0, maxScaled));
-                initialSlider = (int)Math.Max(0.0, Math.Min(maxSlider, Math.Round(curD * 100.0)));
+                double maxScaled = Math.Ceiling(Math.Max(Math.Abs(curD), Math.Abs(defD)) * (ModConfigUiGenerator.FloatSliderScale * 2.0));
+                maxSlider = (int)Math.Min((double)ModConfigUiGenerator.MaxSliderRawValue, Math.Max(200.0, maxScaled));
+                initialSlider = (int)Math.Max(0.0, Math.Min(maxSlider, Math.Round(curD * ModConfigUiGenerator.FloatSliderScale)));
             }
 
             object widget = _sliderCtor.Invoke(new object[] { initialSlider, maxSlider });

@@ -1211,6 +1211,8 @@ namespace OnRailed.Runtime.Tests
                 cfg.Bind("Gameplay", "EnableLaser", true, "Laser toggle", SyncPolicy.HostEnforced);
                 cfg.Bind("Gameplay", "SpeedFactor", 1.5f, "Speed multiplier", SyncPolicy.HostEnforced);
                 cfg.Bind("Gameplay", "NegativeOffset", -10, "Negative int stays read-only", SyncPolicy.LocalOnly);
+                cfg.Bind("Gameplay", "HugeFloat", 15000.5, "Float > 10,000.0 must stay read-only to avoid 100x slider truncation", SyncPolicy.LocalOnly);
+                cfg.Bind("Gameplay", "LargeInt", 500000, "Int <= 1,000,000 remains slider-safe", SyncPolicy.LocalOnly);
                 cfg.Bind("Gameplay", "Mode", SampleMode.Turbo, "Game mode", SyncPolicy.LocalOnly);
                 cfg.Bind("UI", "Banner", "Hello", "Text label", SyncPolicy.LocalOnly);
                 session.RegisterModConfig("cool_mod", cfg);
@@ -1222,6 +1224,10 @@ namespace OnRailed.Runtime.Tests
                     "Generated Settings UI missing expected OnRailed widgets.");
                 Assert(!uiJson.Contains("\"OnRailedNumber\",\"cool_mod\",\"Gameplay\",\"NegativeOffset\""),
                     "Negative numeric config must NOT bind to min=0 slider widget.");
+                Assert(!uiJson.Contains("\"OnRailedNumber\",\"cool_mod\",\"Gameplay\",\"HugeFloat\""),
+                    "Float/double > 10,000.0 must NOT bind to 100x-scaled slider widget.");
+                Assert(uiJson.Contains("\"OnRailedNumber\",\"cool_mod\",\"Gameplay\",\"LargeInt\""),
+                    "Int <= 1,000,000 should bind to slider widget.");
                 Assert(uiJson.Contains("[Host]"), "HostEnforced entries should display [Host] badge.");
                 logMgr.FlushAndClose();
             }

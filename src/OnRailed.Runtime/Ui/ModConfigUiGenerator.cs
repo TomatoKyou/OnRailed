@@ -24,6 +24,10 @@ namespace OnRailed.Runtime.Ui
         public const string WidgetNumber = "OnRailedNumber";
         public const string WidgetEnum = "OnRailedEnum";
 
+        public const int MaxSliderRawValue = 1000000;
+        public const double FloatSliderScale = 100.0;
+        public const double MaxSafeFloatSliderValue = MaxSliderRawValue / FloatSliderScale; // 10,000.0
+
         public static string GenerateSettingsUiJson(RuntimeSession session)
         {
             if (session == null) throw new ArgumentNullException(nameof(session));
@@ -117,8 +121,12 @@ namespace OnRailed.Runtime.Ui
                 {
                     return false;
                 }
-                // Vanilla n.nx slider has min=0 and integer steps; render negative or huge values read-only to avoid corruption
-                if (val < 0.0 || defVal < 0.0 || val > 1000000.0 || defVal > 1000000.0)
+                // Vanilla n.nx slider has min=0 and integer steps up to MaxSliderRawValue;
+                // float/double entries are scaled by 100x so their effective slider ceiling is 10,000.0.
+                double maxAllowed = entry.ValueType == typeof(int)
+                    ? MaxSliderRawValue
+                    : MaxSafeFloatSliderValue;
+                if (val < 0.0 || defVal < 0.0 || val > maxAllowed || defVal > maxAllowed)
                 {
                     return false;
                 }

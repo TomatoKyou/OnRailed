@@ -46,6 +46,7 @@ namespace OnRailed.GameBridge.Audio
         private sealed class ActiveChannel
         {
             public IntPtr ChannelHandle;
+            public IntPtr OwnedSoundHandle; // Non-zero for streams or uncached overflow sounds owned by this voice
             public AudioBus Bus;
             public float UserVolume;
             public bool AttachedToBusGroup;
@@ -168,20 +169,23 @@ namespace OnRailed.GameBridge.Audio
                 if (_disposed || _coreSystem == IntPtr.Zero) return AudioPlaybackHandle.Invalid;
                 PruneFinishedChannelsLocked();
 
-                string cacheKey = (loop ? "L|" : "O|") + filePath;
-                if (!_soundCache.TryGetValue(cacheKey, out IntPtr soundPtr) || soundPtr == IntPtr.Zero)
+                bool useStream = bus == AudioBus.Music || bus == AudioBus.Atmosphere;
+                if (!useStream)
                 {
-                    bool useStream = bus == AudioBus.Music || bus == AudioBus.Atmosphere;
-                    if (!useStream)
+                    try
                     {
-                        try
-                        {
-                            var fi = new System.IO.FileInfo(filePath);
-                            if (fi.Exists && fi.Length > StreamThresholdBytes) useStream = true;
-                        }
-                        catch { }
+                        var fi = new System.IO.FileInfo(filePath);
+                        if (fi.Exists && fi.Length > StreamThresholdBytes) useStream = true;
                     }
+                    catch { }
+                }
 
+                string cacheKey = (loop ? "L|" : "O|") + filePath;
+                IntPtr soundPtr = IntPtr.Zero;
+                bool newlyCreated = false;
+
+                if (useStream || !_soundCache.TryGetValue(cacheKey, out soundPtr) || soundPtr == IntPtr.Zero)
+                {
                     uint mode = FmodDefault | Fmod2D | (useStream ? FmodCreateStream : FmodCreateSample) | (loop ? FmodLoopNormal : FmodLoopOff);
                     byte[] utf8Path = ToNullTerminatedUtf8(filePath);
                     int createRes = FMOD5_System_CreateSound(_coreSystem, utf8Path, mode, IntPtr.Zero, out soundPtr);
@@ -190,19 +194,7 @@ namespace OnRailed.GameBridge.Audio
                         _logger?.Warn("AudioFmod: FMOD5_System_CreateSound failed (err=" + createRes + ") for '" + filePath + "'.");
                         return AudioPlaybackHandle.Invalid;
                     }
-
-                    if (!useStream && _soundCache.Count < MaxCachedSounds)
-                    {
-                        _soundCache[cacheKey] = soundPtr;
-                    }
-                    else if (useStream)
-                    {
-                        // Streams cannot be shared across simultaneous voices; track only if cache has room
-                        if (_soundCache.Count < MaxCachedSounds)
-                        {
-                            _soundCache[cacheKey + "#" + _nextHandleId] = soundPtr;
-                        }
-                    }
+                    newlyCreated = true;
                 }
 
                 IntPtr busGroup = TryGetVanillaBusChannelGroup(bus);
@@ -211,6 +203,7 @@ namespace OnRailed.GameBridge.Audio
                 int playRes = FMOD5_System_PlaySound(_coreSystem, soundPtr, busGroup, paused: true, out IntPtr channelPtr);
                 if (playRes != 0 || channelPtr == IntPtr.Zero)
                 {
+                    if (newlyCreated) ReleaseSoundSafe(soundPtr);
                     _logger?.Warn("AudioFmod: FMOD5_System_PlaySound failed (err=" + playRes + ") for '" + filePath + "'.");
                     return AudioPlaybackHandle.Invalid;
                 }
@@ -223,14 +216,30 @@ namespace OnRailed.GameBridge.Audio
                 if (unpauseRes != 0)
                 {
                     try { FMOD5_Channel_Stop(channelPtr); } catch { }
+                    if (newlyCreated) ReleaseSoundSafe(soundPtr);
                     _logger?.Warn("AudioFmod: FMOD5_Channel_SetPaused failed (err=" + unpauseRes + ") for '" + filePath + "'.");
                     return AudioPlaybackHandle.Invalid;
+                }
+
+                // Ownership transfer: cacheable SFX samples go into _soundCache; streams & >MaxCachedSounds voices are channel-owned.
+                IntPtr channelOwnedSound = IntPtr.Zero;
+                if (newlyCreated)
+                {
+                    if (!useStream && _soundCache.Count < MaxCachedSounds)
+                    {
+                        _soundCache[cacheKey] = soundPtr;
+                    }
+                    else
+                    {
+                        channelOwnedSound = soundPtr;
+                    }
                 }
 
                 int handleId = _nextHandleId++;
                 _channels[handleId] = new ActiveChannel
                 {
                     ChannelHandle = channelPtr,
+                    OwnedSoundHandle = channelOwnedSound,
                     Bus = bus,
                     UserVolume = volume,
                     AttachedToBusGroup = attachedToGroup
@@ -247,7 +256,12 @@ namespace OnRailed.GameBridge.Audio
             {
                 if (_disposed || !_channels.TryGetValue(handle.Id, out ActiveChannel ch)) return false;
                 _channels.Remove(handle.Id);
-                return FMOD5_Channel_Stop(ch.ChannelHandle) == 0;
+                bool stopped = FMOD5_Channel_Stop(ch.ChannelHandle) == 0;
+                if (ch.OwnedSoundHandle != IntPtr.Zero)
+                {
+                    ReleaseSoundSafe(ch.OwnedSoundHandle);
+                }
+                return stopped;
             }
         }
 
@@ -273,6 +287,10 @@ namespace OnRailed.GameBridge.Audio
                 if (res != 0 || !playing)
                 {
                     _channels.Remove(handle.Id);
+                    if (ch.OwnedSoundHandle != IntPtr.Zero)
+                    {
+                        ReleaseSoundSafe(ch.OwnedSoundHandle);
+                    }
                     return false;
                 }
                 return true;
@@ -297,6 +315,10 @@ namespace OnRailed.GameBridge.Audio
                 foreach (ActiveChannel ch in _channels.Values)
                 {
                     try { FMOD5_Channel_Stop(ch.ChannelHandle); } catch { }
+                    if (ch.OwnedSoundHandle != IntPtr.Zero)
+                    {
+                        ReleaseSoundSafe(ch.OwnedSoundHandle);
+                    }
                 }
                 _channels.Clear();
 
@@ -304,7 +326,7 @@ namespace OnRailed.GameBridge.Audio
                 {
                     if (soundPtr != IntPtr.Zero)
                     {
-                        try { FMOD5_Sound_Release(soundPtr); } catch { }
+                        ReleaseSoundSafe(soundPtr);
                     }
                 }
                 _soundCache.Clear();
@@ -425,8 +447,21 @@ namespace OnRailed.GameBridge.Audio
             }
             for (int i = 0; i < stale.Count; i++)
             {
-                _channels.Remove(stale[i]);
+                if (_channels.TryGetValue(stale[i], out ActiveChannel finished))
+                {
+                    _channels.Remove(stale[i]);
+                    if (finished.OwnedSoundHandle != IntPtr.Zero)
+                    {
+                        ReleaseSoundSafe(finished.OwnedSoundHandle);
+                    }
+                }
             }
+        }
+
+        private static void ReleaseSoundSafe(IntPtr soundPtr)
+        {
+            if (soundPtr == IntPtr.Zero) return;
+            try { FMOD5_Sound_Release(soundPtr); } catch { }
         }
 
         private static string GetBusPath(AudioBus bus)

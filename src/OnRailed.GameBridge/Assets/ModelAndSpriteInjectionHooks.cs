@@ -21,6 +21,7 @@ namespace OnRailed.GameBridge.Assets
     {
         private static readonly object AtlasSync = new object();
         private static readonly List<Texture2D> OwnedTextures = new List<Texture2D>();
+        private static readonly List<Texture2D> RetiredTextures = new List<Texture2D>();
         private static bool _shutdownRegistered;
 
         private static RuntimeSession _session;
@@ -280,10 +281,11 @@ namespace OnRailed.GameBridge.Assets
                 return;
             }
 
-            DisposeOwnedTextures();
-
             var loaded = new Dictionary<string, LoadedSpriteBitmap>(StringComparer.Ordinal);
             var inputs = new List<AtlasInputRect>();
+            var newOwnedTextures = new List<Texture2D>();
+            var pendingEntries = new List<KeyValuePair<string, object>>();
+            bool committed = false;
 
             try
             {
@@ -314,7 +316,7 @@ namespace OnRailed.GameBridge.Assets
                 AtlasPackResult pack = ShelfAtlasPacker.Pack(inputs, ShelfAtlasPacker.DefaultMaxAtlasSize, ShelfAtlasPacker.DefaultPadding);
                 int injected = 0;
 
-                // 1. Build dynamic runtime atlas pages and blit packed sprites with 1px border extrusion
+                // 1. Build dynamic runtime atlas pages and blit packed sprites with 1px border & 4-corner extrusion
                 for (int p = 0; p < pack.Pages.Count; p++)
                 {
                     AtlasPagePlan page = pack.Pages[p];
@@ -332,25 +334,22 @@ namespace OnRailed.GameBridge.Assets
 
                     var atlasTex = new Texture2D(device, page.Width, page.Height, false, SurfaceFormat.Color);
                     atlasTex.SetData(atlasPixels);
-                    TrackOwnedTexture(atlasTex);
+                    newOwnedTextures.Add(atlasTex);
 
-                    lock (spritesDict)
+                    for (int k = 0; k < page.Placements.Count; k++)
                     {
-                        for (int k = 0; k < page.Placements.Count; k++)
-                        {
-                            AtlasPlacement pl = page.Placements[k];
-                            LoadedSpriteBitmap bmp = loaded[pl.Key];
-                            RegisterSpriteEntry(
-                                spritesDict,
-                                bmp,
-                                atlasTex,
-                                new Rectangle(pl.X, pl.Y, pl.Width, pl.Height));
-                            injected++;
-                        }
+                        AtlasPlacement pl = page.Placements[k];
+                        LoadedSpriteBitmap bmp = loaded[pl.Key];
+                        BuildPendingSpriteEntries(
+                            pendingEntries,
+                            bmp,
+                            atlasTex,
+                            new Rectangle(pl.X, pl.Y, pl.Width, pl.Height));
+                        injected++;
                     }
                 }
 
-                // 2. Register oversized sprites directly as standalone Texture2D entries (premultiplied alpha)
+                // 2. Prepare oversized sprites as standalone Texture2D entries (premultiplied alpha)
                 for (int s = 0; s < pack.StandaloneKeys.Count; s++)
                 {
                     string key = pack.StandaloneKeys[s];
@@ -361,18 +360,28 @@ namespace OnRailed.GameBridge.Assets
                     bmp.Texture.SetData(standalonePixels);
 
                     bmp.KeepStandalone = true;
-                    TrackOwnedTexture(bmp.Texture);
+                    newOwnedTextures.Add(bmp.Texture);
 
-                    lock (spritesDict)
-                    {
-                        RegisterSpriteEntry(
-                            spritesDict,
-                            bmp,
-                            bmp.Texture,
-                            new Rectangle(0, 0, bmp.Texture.Width, bmp.Texture.Height));
-                    }
+                    BuildPendingSpriteEntries(
+                        pendingEntries,
+                        bmp,
+                        bmp.Texture,
+                        new Rectangle(0, 0, bmp.Texture.Width, bmp.Texture.Height));
                     injected++;
                 }
+
+                // 3. Atomically commit all new K.KH entries BEFORE retiring previous atlases
+                //    so in-flight render frames, empty inputs, or mid-build exceptions never see disposed textures.
+                lock (spritesDict)
+                {
+                    for (int i = 0; i < pendingEntries.Count; i++)
+                    {
+                        spritesDict[pendingEntries[i].Key] = pendingEntries[i].Value;
+                    }
+                }
+
+                SwapOwnedTexturesAndRetirePrevious(newOwnedTextures);
+                committed = true;
 
                 _logger?.Info(
                     "AssetSprites: Injected " + injected + " sprite(s) into L.Lg.Bsl (" +
@@ -380,10 +389,15 @@ namespace OnRailed.GameBridge.Assets
             }
             finally
             {
-                // Dispose temporary staging textures that were blitted into atlases
+                if (!committed)
+                {
+                    DisposeTextureList(newOwnedTextures);
+                }
+
+                // Dispose temporary staging textures that were blitted into atlases (or failed before commit)
                 foreach (LoadedSpriteBitmap bmp in loaded.Values)
                 {
-                    if (!bmp.KeepStandalone && bmp.Texture != null && !bmp.Texture.IsDisposed)
+                    if ((!committed || !bmp.KeepStandalone) && bmp.Texture != null && !bmp.Texture.IsDisposed)
                     {
                         try { bmp.Texture.Dispose(); } catch { }
                     }
@@ -391,8 +405,8 @@ namespace OnRailed.GameBridge.Assets
             }
         }
 
-        private static void RegisterSpriteEntry(
-            IDictionary spritesDict,
+        private static void BuildPendingSpriteEntries(
+            List<KeyValuePair<string, object>> pendingEntries,
             LoadedSpriteBitmap bmp,
             Texture2D targetTex,
             Rectangle srcRect)
@@ -414,10 +428,10 @@ namespace OnRailed.GameBridge.Assets
                 scale
             });
 
-            spritesDict[key] = entry;
+            pendingEntries.Add(new KeyValuePair<string, object>(key, entry));
             if (bmp.Asset.AllowVanillaOverride && bmp.Meta != null && !string.IsNullOrWhiteSpace(bmp.Meta.OverrideVanilla))
             {
-                spritesDict[bmp.Meta.OverrideVanilla.Trim()] = entry;
+                pendingEntries.Add(new KeyValuePair<string, object>(bmp.Meta.OverrideVanilla.Trim(), entry));
             }
         }
 
@@ -512,27 +526,59 @@ namespace OnRailed.GameBridge.Assets
             return null;
         }
 
-        private static void TrackOwnedTexture(Texture2D tex)
+        private static void SwapOwnedTexturesAndRetirePrevious(List<Texture2D> newOwned)
         {
+            List<Texture2D> staleToDispose = null;
             lock (AtlasSync)
             {
-                OwnedTextures.Add(tex);
+                // Dispose textures retired from a previous reload cycle (no longer referenced by any in-flight draw)
+                if (RetiredTextures.Count > 0)
+                {
+                    staleToDispose = new List<Texture2D>(RetiredTextures);
+                    RetiredTextures.Clear();
+                }
+
+                // Defer disposal of just-replaced active textures until next reload or process exit
+                if (OwnedTextures.Count > 0)
+                {
+                    RetiredTextures.AddRange(OwnedTextures);
+                    OwnedTextures.Clear();
+                }
+
+                OwnedTextures.AddRange(newOwned);
+            }
+
+            if (staleToDispose != null)
+            {
+                DisposeTextureList(staleToDispose);
             }
         }
 
         internal static void DisposeOwnedTextures()
         {
+            List<Texture2D> allToDispose;
             lock (AtlasSync)
             {
-                for (int i = 0; i < OwnedTextures.Count; i++)
-                {
-                    Texture2D tex = OwnedTextures[i];
-                    if (tex != null && !tex.IsDisposed)
-                    {
-                        try { tex.Dispose(); } catch { }
-                    }
-                }
+                allToDispose = new List<Texture2D>(OwnedTextures.Count + RetiredTextures.Count);
+                allToDispose.AddRange(OwnedTextures);
+                allToDispose.AddRange(RetiredTextures);
                 OwnedTextures.Clear();
+                RetiredTextures.Clear();
+            }
+
+            DisposeTextureList(allToDispose);
+        }
+
+        private static void DisposeTextureList(List<Texture2D> list)
+        {
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Texture2D tex = list[i];
+                if (tex != null && !tex.IsDisposed)
+                {
+                    try { tex.Dispose(); } catch { }
+                }
             }
         }
 
