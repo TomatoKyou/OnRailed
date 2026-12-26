@@ -17,6 +17,9 @@ namespace OnRailed.Runtime.Network
         /// <summary>Reserved internal channel on Event 182 carrying live vanilla wagon extension deltas.</summary>
         public static readonly ResourceId WagonExtensionSyncChannel = new ResourceId("onrailed", "wagon_ext_sync");
 
+        /// <summary>Reserved internal channel on Event 182 carrying host-authoritative combat actions (e.g. remote player kill).</summary>
+        public static readonly ResourceId CombatActionChannel = new ResourceId("onrailed", "combat_action");
+
         public static bool IsReservedOnRailedCode(byte eventCode) =>
             eventCode >= Handshake && eventCode <= ChannelUnreliable;
     }
@@ -578,6 +581,33 @@ namespace OnRailed.Runtime.Network
             catch
             {
                 return false;
+            }
+        }
+
+        private const byte CombatActionKindPlayerKill = 1;
+
+        public static byte[] EncodePlayerKillRequest(int playerEntityId)
+        {
+            using (var ms = new MemoryStream(5))
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8))
+            {
+                bw.Write(CombatActionKindPlayerKill);
+                bw.Write(playerEntityId);
+                return ms.ToArray();
+            }
+        }
+
+        public static bool TryDecodePlayerKillRequest(byte[] payload, out int playerEntityId)
+        {
+            playerEntityId = 0;
+            if (payload == null || payload.Length != 5) return false;
+            using (var ms = new MemoryStream(payload))
+            using (var br = new BinaryReader(ms, Encoding.UTF8))
+            {
+                byte kind = br.ReadByte();
+                if (kind != CombatActionKindPlayerKill) return false;
+                playerEntityId = br.ReadInt32();
+                return playerEntityId != 0;
             }
         }
 

@@ -474,7 +474,9 @@ namespace OnRailed.Api.Content
         /// <summary>Custom mod-registered entity.</summary>
         CustomEntity = 6,
         /// <summary>Any other entity.</summary>
-        Other = 7
+        Other = 7,
+        /// <summary>Friendly or neutral NPC entity (sheriff, shop robot, supply plane).</summary>
+        Npc = 8
     }
 
     /// <summary>

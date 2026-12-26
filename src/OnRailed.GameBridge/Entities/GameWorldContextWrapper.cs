@@ -9,6 +9,8 @@ using OnRailed.Api.Audio;
 using OnRailed.Api.Content;
 using OnRailed.GameBridge.Symbols;
 using OnRailed.Runtime;
+using OnRailed.Runtime.Network;
+using OnRailed.Runtime.World;
 
 namespace OnRailed.GameBridge.Entities
 {
@@ -23,6 +25,7 @@ namespace OnRailed.GameBridge.Entities
         public bool HasBridge { get; }
         public int RemainingHitPoints { get; }
         public float SnowDepth { get; }
+        public int SnowLayers { get; }
         public ResourceId CustomTileId { get; }
 
         public GameTileInfoSnapshot(
@@ -35,6 +38,7 @@ namespace OnRailed.GameBridge.Entities
             bool hasBridge,
             int remainingHitPoints,
             float snowDepth,
+            int snowLayers,
             ResourceId customTileId)
         {
             Coord = coord;
@@ -46,6 +50,7 @@ namespace OnRailed.GameBridge.Entities
             HasBridge = hasBridge;
             RemainingHitPoints = remainingHitPoints;
             SnowDepth = snowDepth;
+            SnowLayers = snowLayers;
             CustomTileId = customTileId;
         }
     }
@@ -85,12 +90,25 @@ namespace OnRailed.GameBridge.Entities
 
         public bool IsHeldOrStored => GameWorldContextWrapper.IsHeldOrStoredNative(_native);
         public bool IsAlive => !ModdedEntityRuntimeBridge.IsEntityDisposed(_native);
+        public int HitPoints => GameWorldContextWrapper.GetCreatureHitPoints(_native);
+        public bool IsDead => !IsAlive || GameWorldContextWrapper.IsCreatureDead(_native);
 
         public GameWorldEntityWrapper(object native, WorldEntityKind kind, ResourceId defId)
         {
             _native = native;
             Kind = kind;
             DefinitionId = defId;
+        }
+
+        public bool TryDamage(int amount = 1)
+        {
+            if (amount < 1) throw new ArgumentOutOfRangeException(nameof(amount), "amount must be >= 1.");
+            return GameWorldContextWrapper.TryDamageCreature(_native, amount);
+        }
+
+        public bool TryKill()
+        {
+            return GameWorldContextWrapper.TryKillCreature(_native);
         }
 
         public void Destroy()
@@ -129,6 +147,7 @@ namespace OnRailed.GameBridge.Entities
         private static PropertyInfo _walkableProp;
         private static PropertyInfo _buildableProp;
         private static PropertyInfo _snowDepthProp;
+        private static MethodInfo _snowLayersMethod;
         private static Type _waterTileType;
         private static Type _bridgeType;
         private static ConstructorInfo _bridgeCtor;
@@ -149,6 +168,7 @@ namespace OnRailed.GameBridge.Entities
         private static ConstructorInfo _treeCtor;
         private static MethodInfo _treeHitMethod;
         private static MethodInfo _treeBreakMethod;
+        private static MethodInfo _treeSetHitsMethod;
         private static PropertyInfo _treeDepletedProp;
         private static FieldInfo _treeHitsField;
         private static Type _rockType;
@@ -164,6 +184,19 @@ namespace OnRailed.GameBridge.Entities
         private static MethodInfo _shopGetBoltsMethod;
         private static MethodInfo _shopSetBoltsMethod;
         private static Type _shopManagerType;
+        private static Type _playerType;
+        private static Type _wagonBaseType;
+        private static Type _creatureBaseType;
+        private static Type _animalMarkerInterface;
+        private static FieldInfo _creatureHpField;
+        private static PropertyInfo _creatureIsDeadProp;
+        private static MethodInfo _creatureSetHpMethod;
+        private static MethodInfo _creatureHitOnceMethod;
+        private static MethodInfo _creatureKillMethod;
+        private static MethodInfo _dynamicKillMethod;
+        private static ConstructorInfo _creatureHitEffectCtor;
+        private static Dictionary<Type, WorldEntityKind> _creatureKindByType;
+        private static PhotonMultiplayerCoordinator _subscribedCoordinator;
 
         private static volatile object _activeTrainSystem;
         private static volatile object _activeSimContext;
@@ -266,12 +299,14 @@ namespace OnRailed.GameBridge.Entities
                 _walkableProp = tileCell.GetProperty("Dca", BindingFlags.Instance | BindingFlags.Public);
                 _buildableProp = tileCell.GetProperty("DcB", BindingFlags.Instance | BindingFlags.Public);
                 _snowDepthProp = tileCell.GetProperty("DCY", BindingFlags.Instance | BindingFlags.Public);
+                _snowLayersMethod = tileCell.GetMethod("aJ", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
             }
 
             if (_treeType != null)
             {
                 _treeHitMethod = _treeType.GetMethod("Bi", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
                 _treeBreakMethod = _treeType.GetMethod("BI", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                _treeSetHitsMethod = _treeType.GetMethod("c", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(int) }, null);
                 _treeDepletedProp = _treeType.GetProperty("DDE", BindingFlags.Instance | BindingFlags.Public);
                 _treeHitsField = _treeType.GetField("cpz", BindingFlags.Instance | BindingFlags.NonPublic);
             }
@@ -293,6 +328,187 @@ namespace OnRailed.GameBridge.Entities
                 _shopGetBoltsMethod = _shopManagerType.GetMethod("aR", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
                 _shopSetBoltsMethod = _shopManagerType.GetMethod("c", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(int) }, null);
             }
+
+            _playerType = symbols.ResolveType(SymbolKeys.Types.PlayerEntity);
+            _wagonBaseType = symbols.ResolveType(SymbolKeys.Types.WagonBase);
+            _creatureBaseType = symbols.ResolveType(SymbolKeys.Types.CreatureBase);
+            _animalMarkerInterface = symbols.ResolveType(SymbolKeys.Types.AnimalMarkerInterface);
+            _creatureHitEffectCtor = symbols.ResolveConstructor(SymbolKeys.Methods.CreatureHitEffectCtor);
+
+            if (_dynamicBaseType != null && _trainSystemType != null)
+            {
+                _dynamicKillMethod = _dynamicBaseType.GetMethod("B", BindingFlags.Instance | BindingFlags.Public, null, new[] { _trainSystemType }, null);
+            }
+            if (_creatureBaseType != null)
+            {
+                _creatureHpField = _creatureBaseType.GetField("cOu", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                _creatureIsDeadProp = _creatureBaseType.GetProperty("DDb", BindingFlags.Instance | BindingFlags.Public);
+                _creatureSetHpMethod = _creatureBaseType.GetMethod("c", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(int) }, null);
+                _creatureHitOnceMethod = _creatureBaseType.GetMethod("aZ", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                if (_trainSystemType != null)
+                {
+                    _creatureKillMethod = _creatureBaseType.GetMethod("B", BindingFlags.Instance | BindingFlags.Public, null, new[] { _trainSystemType }, null);
+                }
+            }
+
+            _creatureKindByType = BuildCreatureKindMap(symbols);
+
+            if (_subscribedCoordinator != null)
+            {
+                _subscribedCoordinator.RemotePlayerKillRequested -= HandleRemotePlayerKillRequested;
+                _subscribedCoordinator = null;
+            }
+            if (_session != null && _session.Multiplayer != null)
+            {
+                _subscribedCoordinator = _session.Multiplayer;
+                _subscribedCoordinator.RemotePlayerKillRequested += HandleRemotePlayerKillRequested;
+            }
+        }
+
+        private static Dictionary<Type, WorldEntityKind> BuildCreatureKindMap(SymbolBindingManager symbols)
+        {
+            var map = new Dictionary<Type, WorldEntityKind>();
+            void AddKey(string key, WorldEntityKind kind)
+            {
+                Type t = symbols.ResolveType(key);
+                if (t != null) map[t] = kind;
+            }
+
+            AddKey(SymbolKeys.Types.CreatureEnemyCreep, WorldEntityKind.Enemy);
+            AddKey(SymbolKeys.Types.CreatureEnemyGhost1, WorldEntityKind.Enemy);
+            AddKey(SymbolKeys.Types.CreatureEnemyGhost2, WorldEntityKind.Enemy);
+            AddKey(SymbolKeys.Types.CreatureEnemyBandit, WorldEntityKind.Enemy);
+            AddKey(SymbolKeys.Types.CreatureEnemyBlob, WorldEntityKind.Enemy);
+            AddKey(SymbolKeys.Types.CreatureEnemyYeti, WorldEntityKind.Enemy);
+
+            AddKey(SymbolKeys.Types.CreatureNpcSheriff, WorldEntityKind.Npc);
+            AddKey(SymbolKeys.Types.CreatureNpcShopRobot, WorldEntityKind.Npc);
+            AddKey(SymbolKeys.Types.CreatureNpcSupplyPlane, WorldEntityKind.Npc);
+
+            AddKey(SymbolKeys.Types.CreatureAnimalGoatSheep, WorldEntityKind.Animal);
+            AddKey(SymbolKeys.Types.CreatureAnimalSheep, WorldEntityKind.Animal);
+            AddKey(SymbolKeys.Types.CreatureAnimalSquirrel, WorldEntityKind.Animal);
+            return map;
+        }
+
+        internal static bool TryRelayRemotePlayerKill(int playerEntityId)
+        {
+            if (playerEntityId == 0 || _session == null || _session.Multiplayer == null) return false;
+            return _session.Multiplayer.BroadcastPlayerKillRequest(playerEntityId);
+        }
+
+        private static void HandleRemotePlayerKillRequested(int playerEntityId)
+        {
+            if (playerEntityId == 0 || _activeTrainSystem == null) return;
+            IReadOnlyList<IPlayer> players = Current().Players;
+            for (int i = 0; i < players.Count; i++)
+            {
+                if (players[i] is GamePlayerWrapper pw && pw.EntityId == playerEntityId)
+                {
+                    if (pw.HasLocalAuthority)
+                    {
+                        pw.TryKillLocalOnly();
+                    }
+                    break;
+                }
+            }
+        }
+
+        internal static int GetCreatureHitPoints(object native)
+        {
+            if (native == null || _creatureBaseType == null || _creatureHpField == null) return -1;
+            if (!_creatureBaseType.IsInstanceOfType(native)) return -1;
+            try { return Convert.ToInt32(_creatureHpField.GetValue(native)); } catch { return -1; }
+        }
+
+        internal static bool IsCreatureDead(object native)
+        {
+            if (native == null) return true;
+            if (ModdedEntityRuntimeBridge.IsEntityDisposed(native)) return true;
+            if (_creatureBaseType != null && _creatureBaseType.IsInstanceOfType(native))
+            {
+                if (_creatureIsDeadProp != null)
+                {
+                    try { return Convert.ToBoolean(_creatureIsDeadProp.GetValue(native, null)); } catch { }
+                }
+                if (_creatureHpField != null)
+                {
+                    try { return Convert.ToInt32(_creatureHpField.GetValue(native)) <= 0; } catch { }
+                }
+            }
+            return false;
+        }
+
+        internal static bool TryDamageCreature(object native, int amount)
+        {
+            if (native == null || amount < 1 || IsCreatureDead(native)) return false;
+            if (_creatureBaseType == null || !_creatureBaseType.IsInstanceOfType(native)) return false;
+            try
+            {
+                // Prefer direct HP setter c(int) so amount == 1 and amount > 1 behave symmetrically
+                // (immediate HP update, debris, sfx_enemy_debris, and Lq cOo MP sync).
+                if (_creatureHpField != null && _creatureSetHpMethod != null)
+                {
+                    int currentHp = Convert.ToInt32(_creatureHpField.GetValue(native));
+                    int nextHp = Math.Max(0, currentHp - amount);
+                    _creatureSetHpMethod.Invoke(native, new object[] { nextHp });
+                    if (nextHp <= 0 && _creatureKillMethod != null && _activeTrainSystem != null)
+                    {
+                        _creatureKillMethod.Invoke(native, new[] { _activeTrainSystem });
+                    }
+                    return true;
+                }
+
+                // Fallback: single-hit native replicated effect (executes on next tick)
+                if (amount == 1 && _creatureHitEffectCtor != null && _activeTrainSystem != null)
+                {
+                    object fx = _creatureHitEffectCtor.Invoke(new object[] { native, null });
+                    ModdedEntityRuntimeBridge.AddEntityChild(_activeTrainSystem, fx);
+                    return true;
+                }
+
+                if (_creatureHitOnceMethod != null)
+                {
+                    for (int i = 0; i < amount && !IsCreatureDead(native); i++)
+                    {
+                        _creatureHitOnceMethod.Invoke(native, null);
+                    }
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal static bool TryKillCreature(object native)
+        {
+            if (native == null || IsCreatureDead(native)) return false;
+            try
+            {
+                if (_creatureBaseType != null && _creatureBaseType.IsInstanceOfType(native))
+                {
+                    // Trigger native debris, sfx_enemy_debris, and Lq cOo sync before instant disposal
+                    if (_creatureSetHpMethod != null)
+                    {
+                        _creatureSetHpMethod.Invoke(native, new object[] { 0 });
+                    }
+                    if (_creatureKillMethod != null && _activeTrainSystem != null)
+                    {
+                        return Convert.ToBoolean(_creatureKillMethod.Invoke(native, new[] { _activeTrainSystem }));
+                    }
+                    ModdedEntityRuntimeBridge.DestroyEntity(native, false);
+                    return true;
+                }
+
+                // Ambient HF animals (e.g. o.oH Bird/Fish/UFO) derive from n.nn and override B(NV)
+                if (_animalMarkerInterface != null && _animalMarkerInterface.IsInstanceOfType(native) &&
+                    _dynamicKillMethod != null && _activeTrainSystem != null)
+                {
+                    return Convert.ToBoolean(_dynamicKillMethod.Invoke(native, new[] { _activeTrainSystem }));
+                }
+            }
+            catch { }
+            return false;
         }
 
         internal static void ClearActiveContext()
@@ -517,7 +733,7 @@ namespace OnRailed.GameBridge.Entities
             Float3 center = TileToWorldCenter(coord);
             if (_trainSystem == null || _getTileCellMethod == null)
             {
-                return new GameTileInfoSnapshot(coord, center, TileKind.EmptyGround, false, false, false, false, 0, 0f, default(ResourceId));
+                return new GameTileInfoSnapshot(coord, center, TileKind.EmptyGround, false, false, false, false, 0, 0f, 0, default(ResourceId));
             }
 
             object cell = null;
@@ -537,6 +753,18 @@ namespace OnRailed.GameBridge.Entities
             bool walkable = cell != null && _walkableProp != null && SafeBool(_walkableProp.GetValue(cell, null));
             bool buildable = cell != null && _buildableProp != null && SafeBool(_buildableProp.GetValue(cell, null));
             float snow = cell != null && _snowDepthProp != null ? SafeFloat(_snowDepthProp.GetValue(cell, null)) : 0f;
+            int snowLayers = 0;
+            if (cell != null)
+            {
+                if (_snowLayersMethod != null)
+                {
+                    try { snowLayers = Math.Max(0, Convert.ToInt32(_snowLayersMethod.Invoke(cell, null))); } catch { snowLayers = 0; }
+                }
+                else if (snow > 0f)
+                {
+                    snowLayers = (int)Math.Round(snow / 0.14f);
+                }
+            }
             bool hasBridge = obj != null && _bridgeType != null && _bridgeType.IsInstanceOfType(obj);
             bool hasRail = rail != null;
             ResourceId customTileId = default(ResourceId);
@@ -567,7 +795,7 @@ namespace OnRailed.GameBridge.Entities
             else if (cell != null && _waterTileType != null && _waterTileType.IsInstanceOfType(cell)) kind = TileKind.Water;
             else if (obj != null) kind = TileKind.Obstacle;
 
-            return new GameTileInfoSnapshot(coord, center, kind, walkable, buildable, hasRail, hasBridge, hp, snow, customTileId);
+            return new GameTileInfoSnapshot(coord, center, kind, walkable, buildable, hasRail, hasBridge, hp, snow, snowLayers, customTileId);
         }
 
         public IReadOnlyList<ITileInfo> QueryTilesInRadius(Float3 center, float radius)
@@ -645,9 +873,30 @@ namespace OnRailed.GameBridge.Entities
                 if (_treeType != null && _treeType.IsInstanceOfType(obj))
                 {
                     if (_treeDepletedProp != null && SafeBool(_treeDepletedProp.GetValue(obj, null))) return false;
-                    // PS.BI() already spawns wood natively when called; avoid double-drops
-                    if (spawnDrop) _treeBreakMethod?.Invoke(obj, null);
-                    else ModdedEntityRuntimeBridge.DestroyEntity(obj, true);
+                    // PS.BI() already spawns wood natively when called; avoid double-drops.
+                    // When spawnDrop == false, mirror BI() without creating the wood item: clear tile occupant,
+                    // update hits/debris/SFX/sync via c(int), then dispose.
+                    if (spawnDrop)
+                    {
+                        _treeBreakMethod?.Invoke(obj, null);
+                    }
+                    else
+                    {
+                        // PS.c(int) spawns (P_0 - cpz) debris particles; keep delta small (matching vanilla 4-hit tree)
+                        // and invoke before clearing the tile occupant.
+                        if (_treeSetHitsMethod != null)
+                        {
+                            try
+                            {
+                                int currentHits = _treeHitsField != null ? Convert.ToInt32(_treeHitsField.GetValue(obj)) : 0;
+                                int targetHits = Math.Max(currentHits + 1, 4);
+                                _treeSetHitsMethod.Invoke(obj, new object[] { targetHits });
+                            }
+                            catch { }
+                        }
+                        ClearTileOccupantForEntity(obj);
+                        ModdedEntityRuntimeBridge.DestroyEntity(obj, true);
+                    }
                     return true;
                 }
                 if (_rockType != null && _rockType.IsInstanceOfType(obj))
@@ -677,18 +926,96 @@ namespace OnRailed.GameBridge.Entities
             return hit;
         }
 
-        public bool ClearSnowAt(TileCoord coord)
+        private static void ClearTileOccupantForEntity(object entity)
+        {
+            if (entity == null || _dynamicBaseType == null) return;
+            object parent = ModdedEntityRuntimeBridge.GetParent(entity);
+            if (parent == null) return;
+            try
+            {
+                MethodInfo clearMethod = parent.GetType().GetMethod("a", BindingFlags.Instance | BindingFlags.Public, null, new[] { _dynamicBaseType }, null);
+                clearMethod?.Invoke(parent, new object[] { null });
+            }
+            catch { }
+        }
+
+        public bool ClearSnowAt(TileCoord coord) => ClearSnowAt(coord, clearAllLayers: false);
+
+        public bool ClearSnowAt(TileCoord coord, bool clearAllLayers)
         {
             if (_trainSystem == null || _tileBreakEffectCtor == null || _tileGridCoordCtor == null) return false;
-            if (GetTile(coord).SnowDepth <= 0f) return false;
+            ITileInfo tile = GetTile(coord);
+            if (tile.SnowLayers <= 0 && tile.SnowDepth <= 0f) return false;
             try
             {
                 object kf = _tileGridCoordCtor.Invoke(new object[] { coord.X, coord.Y });
-                object fx = _tileBreakEffectCtor.Invoke(new object[] { kf, false });
+                object fx = _tileBreakEffectCtor.Invoke(new object[] { kf, clearAllLayers });
                 ModdedEntityRuntimeBridge.AddEntityChild(_trainSystem, fx);
                 return true;
             }
             catch { return false; }
+        }
+
+        public IReadOnlyList<ITileInfo> QueryTilesAlongSegment(Float3 start, Float3 end, float width = 0f)
+        {
+            List<TileCoord> coords = SegmentQueryGeometry.GetTilesAlongSegment(start, end, width);
+            var results = new List<ITileInfo>(coords.Count);
+            for (int i = 0; i < coords.Count; i++)
+            {
+                results.Add(GetTile(coords[i]));
+            }
+            return new ReadOnlyCollection<ITileInfo>(results);
+        }
+
+        public IReadOnlyList<IWorldEntity> QueryEntitiesAlongSegment(Float3 start, Float3 end, float halfWidth, WorldEntityKind? kindFilter = null)
+        {
+            if (float.IsNaN(halfWidth) || float.IsInfinity(halfWidth) || halfWidth < 0f)
+                throw new ArgumentOutOfRangeException(nameof(halfWidth), "halfWidth must be finite and >= 0.");
+
+            var midpoint = new Float3((start.X + end.X) * 0.5f, (start.Y + end.Y) * 0.5f, (start.Z + end.Z) * 0.5f);
+            float halfLen = Float3.Distance(start, end) * 0.5f;
+            float queryRadius = halfLen + halfWidth + 1f;
+
+            IReadOnlyList<IWorldEntity> candidates = QueryEntitiesInRadius(midpoint, queryRadius);
+            var matched = new List<KeyValuePair<float, IWorldEntity>>();
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                IWorldEntity ent = candidates[i];
+                if (kindFilter.HasValue && ent.Kind != kindFilter.Value) continue;
+                float dist = SegmentQueryGeometry.DistancePointToSegment2D(start, end, ent.WorldPosition, out float t);
+                if (dist <= halfWidth)
+                {
+                    matched.Add(new KeyValuePair<float, IWorldEntity>(t, ent));
+                }
+            }
+
+            matched.Sort((a, b) => a.Key.CompareTo(b.Key));
+            var results = new List<IWorldEntity>(matched.Count);
+            for (int i = 0; i < matched.Count; i++) results.Add(matched[i].Value);
+            return new ReadOnlyCollection<IWorldEntity>(results);
+        }
+
+        public IReadOnlyList<IPlayer> QueryPlayersAlongSegment(Float3 start, Float3 end, float halfWidth)
+        {
+            if (float.IsNaN(halfWidth) || float.IsInfinity(halfWidth) || halfWidth < 0f)
+                throw new ArgumentOutOfRangeException(nameof(halfWidth), "halfWidth must be finite and >= 0.");
+
+            IReadOnlyList<IPlayer> allPlayers = Players;
+            var matched = new List<KeyValuePair<float, IPlayer>>();
+            for (int i = 0; i < allPlayers.Count; i++)
+            {
+                IPlayer p = allPlayers[i];
+                float dist = SegmentQueryGeometry.DistancePointToSegment2D(start, end, p.WorldPosition, out float t);
+                if (dist <= halfWidth)
+                {
+                    matched.Add(new KeyValuePair<float, IPlayer>(t, p));
+                }
+            }
+
+            matched.Sort((a, b) => a.Key.CompareTo(b.Key));
+            var results = new List<IPlayer>(matched.Count);
+            for (int i = 0; i < matched.Count; i++) results.Add(matched[i].Value);
+            return new ReadOnlyCollection<IPlayer>(results);
         }
 
         public bool TryPlaceRail(TileCoord coord, ITrain connectToTrain)
@@ -988,10 +1315,25 @@ namespace OnRailed.GameBridge.Entities
                 defId = itemId;
                 return WorldEntityKind.DroppedItem;
             }
-            string tn = entity.GetType().Name;
-            if (tn == "PK") return WorldEntityKind.Player;
-            if (tn == "pJ" || tn == "Pj" || tn == "pK") return WorldEntityKind.Animal;
-            if (tn == "pE" || tn == "pe" || tn == "pF") return WorldEntityKind.Enemy;
+
+            Type entityType = entity.GetType();
+            if (_playerType != null && _playerType.IsInstanceOfType(entity)) return WorldEntityKind.Player;
+            if (_wagonBaseType != null && _wagonBaseType.IsInstanceOfType(entity)) return WorldEntityKind.Wagon;
+
+            if (_creatureKindByType != null)
+            {
+                for (Type cur = entityType; cur != null && cur != typeof(object); cur = cur.BaseType)
+                {
+                    if (_creatureKindByType.TryGetValue(cur, out WorldEntityKind mappedKind))
+                    {
+                        return mappedKind;
+                    }
+                }
+            }
+            if (_animalMarkerInterface != null && _animalMarkerInterface.IsInstanceOfType(entity))
+            {
+                return WorldEntityKind.Animal;
+            }
             return WorldEntityKind.Other;
         }
 
@@ -1150,7 +1492,13 @@ namespace OnRailed.GameBridge.Entities
                 for (int i = 0; i < entities.Count; i++)
                 {
                     IWorldEntity e = entities[i];
-                    if (e.Kind == WorldEntityKind.Enemy || e.Kind == WorldEntityKind.CustomEntity)
+                    if (e.IsDead) continue;
+                    if (e.Kind == WorldEntityKind.Enemy || e.Kind == WorldEntityKind.Animal)
+                    {
+                        if (!e.TryKill()) e.Destroy();
+                        affected++;
+                    }
+                    else if (e.Kind == WorldEntityKind.CustomEntity)
                     {
                         e.Destroy();
                         affected++;

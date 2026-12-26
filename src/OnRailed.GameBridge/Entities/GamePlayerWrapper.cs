@@ -23,6 +23,7 @@ namespace OnRailed.GameBridge.Entities
         private static Type _bucketType;
         private static MethodInfo _bucketGetFilled;
         private static MethodInfo _bucketSetFilled;
+        private static MethodInfo _bucketPlayUseSound;
         private static FieldInfo _childrenField;
 
         private readonly object _entity;
@@ -57,6 +58,7 @@ namespace OnRailed.GameBridge.Entities
             {
                 _bucketGetFilled = _bucketType.GetMethod("Bg", BindingFlags.Instance | BindingFlags.Public);
                 _bucketSetFilled = _bucketType.GetMethod("D", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(bool) }, null);
+                _bucketPlayUseSound = _bucketType.GetMethod("BH", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
             }
             Type spatialBase = symbols.ResolveType(SymbolKeys.Types.SpatialBase);
             if (spatialBase != null)
@@ -136,6 +138,17 @@ namespace OnRailed.GameBridge.Entities
                 return false;
             }
         }
+
+        public bool TryConsumeWater(bool playSound = true)
+        {
+            if (!IsWaterBucket || !IsWaterBucketFilled) return false;
+            if (!TrySetWaterBucketFilled(false)) return false;
+            if (playSound && _bucketPlayUseSound != null)
+            {
+                try { _bucketPlayUseSound.Invoke(_entity, null); } catch { }
+            }
+            return true;
+        }
     }
 
     /// <summary>
@@ -152,6 +165,9 @@ namespace OnRailed.GameBridge.Entities
         private static FieldInfo _botField;
         private static MethodInfo _botIsActiveMethod;
         private static MethodInfo _showIconMethod;
+        private static MethodInfo _isDeadMethod;
+        private static MethodInfo _killMethod;
+        private static PropertyInfo _hasLocalAuthorityProp;
         private static PropertyInfo _entityIdProp;
         private static PropertyInfo _worldPosProp;
 
@@ -179,11 +195,18 @@ namespace OnRailed.GameBridge.Entities
                     }
                 }
                 _showIconMethod = playerType.GetMethod("A", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(string), typeof(float) }, null);
+                _isDeadMethod = playerType.GetMethod("BP", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                Type trainSystemType = symbols.ResolveType(SymbolKeys.Types.TrainSystem);
+                if (trainSystemType != null)
+                {
+                    _killMethod = playerType.GetMethod("B", BindingFlags.Instance | BindingFlags.Public, null, new[] { trainSystemType }, null);
+                }
             }
             Type entityBase = symbols.ResolveType(SymbolKeys.Types.EntityBase);
             if (entityBase != null)
             {
                 _entityIdProp = entityBase.GetProperty("DCT", BindingFlags.Instance | BindingFlags.Public);
+                _hasLocalAuthorityProp = entityBase.GetProperty("DCP", BindingFlags.Instance | BindingFlags.Public);
             }
             Type spatialBase = symbols.ResolveType(SymbolKeys.Types.SpatialBase);
             if (spatialBase != null)
@@ -233,6 +256,24 @@ namespace OnRailed.GameBridge.Entities
                     return Convert.ToBoolean(_botIsActiveMethod.Invoke(bot, null));
                 }
                 catch { return false; }
+            }
+        }
+
+        public bool IsDead
+        {
+            get
+            {
+                if (_isDeadMethod == null) return false;
+                try { return Convert.ToBoolean(_isDeadMethod.Invoke(_native, null)); } catch { return false; }
+            }
+        }
+
+        internal bool HasLocalAuthority
+        {
+            get
+            {
+                if (_hasLocalAuthorityProp == null) return false;
+                try { return Convert.ToBoolean(_hasLocalAuthorityProp.GetValue(_native, null)); } catch { return false; }
             }
         }
 
@@ -413,6 +454,33 @@ namespace OnRailed.GameBridge.Entities
             catch
             {
             }
+        }
+
+        internal bool TryKillLocalOnly()
+        {
+            if (_killMethod == null || IsDead) return false;
+            object ts = GameWorldContextWrapper.ActiveTrainSystem;
+            if (ts == null) return false;
+            try
+            {
+                return Convert.ToBoolean(_killMethod.Invoke(_native, new[] { ts }));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool TryKill()
+        {
+            if (IsDead) return false;
+            if (HasLocalAuthority)
+            {
+                return TryKillLocalOnly();
+            }
+
+            // P.PK.B(NV) is guarded by DCP (local/owner authority). Relay from host to owning peer.
+            return GameWorldContextWrapper.TryRelayRemotePlayerKill(EntityId);
         }
     }
 }

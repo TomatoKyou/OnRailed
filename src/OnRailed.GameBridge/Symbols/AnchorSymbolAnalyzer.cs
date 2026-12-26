@@ -3441,6 +3441,88 @@ namespace OnRailed.GameBridge.Symbols
                 RegisterType(map, SymbolKeys.Types.TileCellBase, tileCellType);
             }
 
+            // CreatureBase (P.Pk) from unique "sfx_tool_hit_enemy", CreatureHitEffect (m.mE), and AnimalMarkerInterface (HF)
+            TypeDefinition creatureBase = FindOuterDeclaringTypeByString(methodsByString, "sfx_tool_hit_enemy");
+            if (creatureBase != null)
+            {
+                RegisterType(map, SymbolKeys.Types.CreatureBase, creatureBase);
+                if (entityBase != null && dynamicBase != null)
+                {
+                    for (int i = 0; i < allTypes.Count; i++)
+                    {
+                        TypeDefinition td = allTypes[i];
+                        if (!DerivesFrom(td, entityBase.FullName, typeByFullName)) continue;
+                        MethodDefinition hitCtor = FindMethod(td, ".ctor", false, "System.Void", creatureBase.FullName, dynamicBase.FullName);
+                        if (hitCtor != null)
+                        {
+                            RegisterType(map, SymbolKeys.Types.CreatureHitEffect, td);
+                            RegisterMethod(map, SymbolKeys.Methods.CreatureHitEffectCtor, hitCtor);
+                            // Locate HF (AnimalMarkerInterface): first Isinst to an empty/marker interface in m.mE methods
+                            for (int mIdx = 0; mIdx < td.Methods.Count; mIdx++)
+                            {
+                                MethodDefinition hm = td.Methods[mIdx];
+                                if (!hm.HasBody) continue;
+                                foreach (Instruction ins in hm.Body.Instructions)
+                                {
+                                    if (ins.OpCode == OpCodes.Isinst && ins.Operand is TypeReference tr &&
+                                        typeByFullName.TryGetValue(tr.FullName, out TypeDefinition ifaceTd) &&
+                                        ifaceTd.IsInterface && ifaceTd.Methods.Count == 0)
+                                    {
+                                        RegisterType(map, SymbolKeys.Types.AnimalMarkerInterface, ifaceTd);
+                                        break;
+                                    }
+                                }
+                                if (map.Types.ContainsKey(SymbolKeys.Types.AnimalMarkerInterface)) break;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // Anchor-resolve CreatureBase subclasses by model/SFX literals so classification never hardcodes obfuscated names
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Creep", SymbolKeys.Types.CreatureEnemyCreep);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Bandit_1", SymbolKeys.Types.CreatureEnemyBandit);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Blob_1", SymbolKeys.Types.CreatureEnemyBlob);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Yeti_1", SymbolKeys.Types.CreatureEnemyYeti);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Sheriff_1", SymbolKeys.Types.CreatureNpcSheriff);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Worker_44", SymbolKeys.Types.CreatureNpcShopRobot);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Plane_1", SymbolKeys.Types.CreatureNpcSupplyPlane);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Goat_1", SymbolKeys.Types.CreatureAnimalGoatSheep);
+                RegisterCreatureSubclassByString(map, methodsByString, creatureBase, typeByFullName, "Squirrel_1", SymbolKeys.Types.CreatureAnimalSquirrel);
+
+                // Ghost_1 is used by two CreatureBase subclasses (p.pe and p.pK)
+                if (methodsByString.TryGetValue("Ghost_1", out List<MethodDefinition> ghostMethods))
+                {
+                    var ghostTypes = new List<TypeDefinition>();
+                    for (int g = 0; g < ghostMethods.Count; g++)
+                    {
+                        TypeDefinition outer = GetOuterType(ghostMethods[g].DeclaringType);
+                        if (outer != null && DerivesFrom(outer, creatureBase.FullName, typeByFullName) && !ghostTypes.Contains(outer))
+                        {
+                            ghostTypes.Add(outer);
+                        }
+                    }
+                    if (ghostTypes.Count >= 1) RegisterType(map, SymbolKeys.Types.CreatureEnemyGhost1, ghostTypes[0]);
+                    if (ghostTypes.Count >= 2) RegisterType(map, SymbolKeys.Types.CreatureEnemyGhost2, ghostTypes[1]);
+                }
+
+                // Sheep_1 is used by both Goat/Sheep (p.pL) and Sheep-only (p.pl)
+                if (methodsByString.TryGetValue("Sheep_1", out List<MethodDefinition> sheepMethods))
+                {
+                    map.Types.TryGetValue(SymbolKeys.Types.CreatureAnimalGoatSheep, out string goatFullName);
+                    for (int s = 0; s < sheepMethods.Count; s++)
+                    {
+                        TypeDefinition outer = GetOuterType(sheepMethods[s].DeclaringType);
+                        if (outer != null && DerivesFrom(outer, creatureBase.FullName, typeByFullName) &&
+                            !string.Equals(outer.FullName, goatFullName, StringComparison.Ordinal))
+                        {
+                            RegisterType(map, SymbolKeys.Types.CreatureAnimalSheep, outer);
+                            break;
+                        }
+                    }
+                }
+            }
+
             // WaterTileCell (o.oC) from trainSystem Bridge placement method (checks isinst oC)
             if (tileCellType != null && bridgeCallers != null && bridgeCallers.Count > 0 && bridgeCallers[0].HasBody)
             {
@@ -3577,6 +3659,35 @@ namespace OnRailed.GameBridge.Symbols
                     }
                 }
             }
+        }
+
+        private static void RegisterCreatureSubclassByString(
+            SymbolMap map,
+            Dictionary<string, List<MethodDefinition>> methodsByString,
+            TypeDefinition creatureBase,
+            Dictionary<string, TypeDefinition> typeByFullName,
+            string anchorLiteral,
+            string symbolKey)
+        {
+            if (!methodsByString.TryGetValue(anchorLiteral, out List<MethodDefinition> methods)) return;
+            for (int i = 0; i < methods.Count; i++)
+            {
+                TypeDefinition outer = GetOuterType(methods[i].DeclaringType);
+                if (outer != null && DerivesFrom(outer, creatureBase.FullName, typeByFullName))
+                {
+                    RegisterType(map, symbolKey, outer);
+                    return;
+                }
+            }
+        }
+
+        private static TypeDefinition GetOuterType(TypeDefinition td)
+        {
+            while (td != null && td.DeclaringType != null)
+            {
+                td = td.DeclaringType;
+            }
+            return td;
         }
 
         private static bool ReferencesFieldType(MethodDefinition method, string typeFullName)

@@ -722,6 +722,55 @@ namespace OnRailed.Runtime.Network
             }
         }
 
+        /// <summary>
+        /// Raised on client peers when the verified host requests a native kill on a player entity
+        /// (needed because P.PK.B(NV) only executes on the peer owning DCP).
+        /// </summary>
+        public event Action<int> RemotePlayerKillRequested;
+
+        public bool BroadcastPlayerKillRequest(int playerEntityId)
+        {
+            if (playerEntityId == 0)
+            {
+                return false;
+            }
+
+            IPhotonTransportAdapter transport;
+            List<int> verifiedPeers;
+            lock (_sync)
+            {
+                transport = _transport;
+                if (transport == null || _verifiedClientPeers.Count == 0) return false;
+                verifiedPeers = new List<int>(_verifiedClientPeers);
+            }
+
+            if (!transport.IsConnected || !transport.IsHost)
+            {
+                return false;
+            }
+
+            byte[] packet;
+            try
+            {
+                byte[] payload = OnRailedWireProtocol.EncodePlayerKillRequest(playerEntityId);
+                packet = OnRailedWireProtocol.EncodeChannelMessage(
+                    OnRailedEventCodes.ChannelReliable,
+                    OnRailedEventCodes.CombatActionChannel,
+                    payload);
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("NetSync: Failed encoding Event 182 combat player-kill request.", ex);
+                return false;
+            }
+
+            for (int i = 0; i < verifiedPeers.Count; i++)
+            {
+                transport.SendToPeer(OnRailedEventCodes.ChannelReliable, packet, reliable: true, verifiedPeers[i]);
+            }
+            return true;
+        }
+
         private void ProcessIncomingPhotonEvent(int senderPeerId, byte eventCode, byte[] data, int length, long epoch)
         {
             IPhotonTransportAdapter transport = GetTransport();
@@ -1228,6 +1277,36 @@ namespace OnRailed.Runtime.Network
                 else
                 {
                     _logger?.Warn("NetSync: Dropped malformed onrailed:wagon_ext_sync delta payload from host.");
+                }
+                return;
+            }
+
+            // Internal OnRailed channel for host-authoritative combat actions (never exposed to mod subscriptions)
+            if (channel == OnRailedEventCodes.CombatActionChannel)
+            {
+                if (eventCode != OnRailedEventCodes.ChannelReliable || !isFromHost || localIsHost)
+                {
+                    if (!isFromHost && !localIsHost)
+                    {
+                        _logger?.Warn("NetSync: Ignored spoofed onrailed:combat_action packet from non-host peer " + senderPeerId + ".");
+                    }
+                    return;
+                }
+
+                if (OnRailedWireProtocol.TryDecodePlayerKillRequest(payload, out int targetPlayerEntityId))
+                {
+                    try
+                    {
+                        RemotePlayerKillRequested?.Invoke(targetPlayerEntityId);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Error("NetSync: Error dispatching remote player kill for entity " + targetPlayerEntityId + ".", ex);
+                    }
+                }
+                else
+                {
+                    _logger?.Warn("NetSync: Dropped malformed onrailed:combat_action payload from host.");
                 }
                 return;
             }

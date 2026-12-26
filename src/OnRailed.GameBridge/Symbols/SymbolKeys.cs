@@ -100,6 +100,23 @@ namespace OnRailed.GameBridge.Symbols
             public const string RenderFlagsEnum = "RenderFlagsEnum";
             public const string HudDrawer = "HudDrawer";
             public const string ProgressBarStyleEnum = "ProgressBarStyleEnum";
+
+            // World & Combat High-Level API types
+            public const string CreatureBase = "CreatureBase";
+            public const string CreatureHitEffect = "CreatureHitEffect";
+            public const string AnimalMarkerInterface = "AnimalMarkerInterface";
+            public const string CreatureEnemyCreep = "CreatureEnemyCreep";
+            public const string CreatureEnemyGhost1 = "CreatureEnemyGhost1";
+            public const string CreatureEnemyGhost2 = "CreatureEnemyGhost2";
+            public const string CreatureEnemyBandit = "CreatureEnemyBandit";
+            public const string CreatureEnemyBlob = "CreatureEnemyBlob";
+            public const string CreatureEnemyYeti = "CreatureEnemyYeti";
+            public const string CreatureNpcSheriff = "CreatureNpcSheriff";
+            public const string CreatureNpcShopRobot = "CreatureNpcShopRobot";
+            public const string CreatureNpcSupplyPlane = "CreatureNpcSupplyPlane";
+            public const string CreatureAnimalGoatSheep = "CreatureAnimalGoatSheep";
+            public const string CreatureAnimalSheep = "CreatureAnimalSheep";
+            public const string CreatureAnimalSquirrel = "CreatureAnimalSquirrel";
         }
 
         public static class Methods
@@ -263,6 +280,7 @@ namespace OnRailed.GameBridge.Symbols
             public const string RockEntityCtor = "RockEntity.Ctor";
             public const string TileBreakEffectCtor = "TileBreakEffect.Ctor";
             public const string ExplosionEffectCtor = "ExplosionEffect.Ctor";
+            public const string CreatureHitEffectCtor = "CreatureHitEffect.Ctor";
             public const string ArcLauncherEntityCtor = "ArcLauncherEntity.Ctor";
             public const string ParticleEmitterCtor = "ParticleEmitter.Ctor";
             public const string ParticleEmitterSetPreset = "ParticleEmitter.SetPreset";
@@ -406,7 +424,10 @@ namespace OnRailed.GameBridge.Symbols
             Types.SyncedRateEnum,
             Types.RenderFlagsEnum,
             Types.HudDrawer,
-            Types.ProgressBarStyleEnum
+            Types.ProgressBarStyleEnum,
+            Types.CreatureBase,
+            Types.CreatureHitEffect,
+            Types.AnimalMarkerInterface
         };
 
         public static readonly string[] RequiredMethods =
@@ -546,6 +567,7 @@ namespace OnRailed.GameBridge.Symbols
             Methods.RockEntityCtor,
             Methods.TileBreakEffectCtor,
             Methods.ExplosionEffectCtor,
+            Methods.CreatureHitEffectCtor,
             Methods.ArcLauncherEntityCtor,
             Methods.ParticleEmitterCtor,
             Methods.ParticleEmitterSetPreset,

@@ -30,6 +30,7 @@ using OnRailed.Runtime.Services;
 using OnRailed.Runtime.Symbols;
 using OnRailed.Runtime.Ui;
 using OnRailed.Runtime.Versioning;
+using OnRailed.Runtime.World;
 
 namespace OnRailed.Runtime.Tests
 {
@@ -84,6 +85,7 @@ namespace OnRailed.Runtime.Tests
             Run("High-level IAudioService bus pause, mute, ducking, StopAll & rollback", TestHighLevelAudioBusControls);
             Run("Per-save mod config overrides, sidecar persistence & host-follow-all sync", TestPerSaveModConfigsAndHostFollowAll);
             Run("Redesigned ModConfigUiGenerator headers, decimal format, help footer & lobby read-only", TestModConfigUiRedesignedAndReadOnly);
+            Run("High-level SegmentQueryGeometry (line/beam tiles, distances) & CombatAction wire codec", TestSegmentQueryGeometryAndCombatWire);
 
             Console.WriteLine();
             Console.WriteLine("Results: " + _passed + " passed, " + _failed + " failed.");
@@ -2044,6 +2046,59 @@ namespace OnRailed.Runtime.Tests
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        private static void TestSegmentQueryGeometryAndCombatWire()
+        {
+            // 1. DistancePointToSegment2D
+            float d0 = SegmentQueryGeometry.DistancePointToSegment2D(new Float3(0f, 0f, 0f), new Float3(10f, 0f, 0f), new Float3(5f, 3f, 99f), out float t0);
+            Assert(Math.Abs(d0 - 3f) < 1e-4f && Math.Abs(t0 - 0.5f) < 1e-4f, "Expected midpoint perpendicular distance 3 and t=0.5.");
+
+            float dClamp = SegmentQueryGeometry.DistancePointToSegment2D(new Float3(0f, 0f, 0f), new Float3(10f, 0f, 0f), new Float3(-4f, 0f, 0f), out float tClamp);
+            Assert(Math.Abs(dClamp - 4f) < 1e-4f && tClamp == 0f, "Expected clamped start distance 4 and t=0.");
+
+            float dZero = SegmentQueryGeometry.DistancePointToSegment2D(new Float3(2f, 2f, 0f), new Float3(2f, 2f, 0f), new Float3(5f, 6f, 0f), out float tZero);
+            Assert(Math.Abs(dZero - 5f) < 1e-4f && tZero == 0f, "Expected degenerate segment distance 5.");
+
+            // 2. GetTilesAlongSegment: horizontal beam
+            List<TileCoord> horiz = SegmentQueryGeometry.GetTilesAlongSegment(new Float3(0f, 0f, 0f), new Float3(4f, 0f, 0f), 0f);
+            Assert(horiz.Count == 5, "Expected 5 tiles along (0,0)->(4,0), got " + horiz.Count);
+            for (int i = 0; i < 5; i++)
+            {
+                Assert(horiz[i].X == i && horiz[i].Y == 0, "Expected ordered tile (" + i + ",0), got " + horiz[i]);
+            }
+
+            // 3. GetTilesAlongSegment: beam with width includes adjacent rows and is monotonic from width=0
+            List<TileCoord> wide = SegmentQueryGeometry.GetTilesAlongSegment(new Float3(0f, 0f, 0f), new Float3(2f, 0f, 0f), 1.5f);
+            Assert(wide.Contains(new TileCoord(1, 1)) && wide.Contains(new TileCoord(1, -1)), "Wide beam should include Y=+-1 neighbors.");
+
+            // Diagonal corner-graze monotonicity: width=0 must be a subset of width=0.001 and width=0.5
+            var diagStart = new Float3(0f, 0.45f, 0f);
+            var diagEnd = new Float3(2.45f, 2.9f, 0f);
+            List<TileCoord> diag0 = SegmentQueryGeometry.GetTilesAlongSegment(diagStart, diagEnd, 0f);
+            List<TileCoord> diagTiny = SegmentQueryGeometry.GetTilesAlongSegment(diagStart, diagEnd, 0.001f);
+            List<TileCoord> diagMid = SegmentQueryGeometry.GetTilesAlongSegment(diagStart, diagEnd, 0.5f);
+            for (int i = 0; i < diag0.Count; i++)
+            {
+                Assert(diagTiny.Contains(diag0[i]), "width=0.001 must be a superset of width=0 (missing " + diag0[i] + ").");
+            }
+            for (int i = 0; i < diagTiny.Count; i++)
+            {
+                Assert(diagMid.Contains(diagTiny[i]), "width=0.5 must be a superset of width=0.001 (missing " + diagTiny[i] + ").");
+            }
+
+            // 4. Negative/NaN width and non-finite coordinates throw
+            AssertThrows<ArgumentOutOfRangeException>(() => SegmentQueryGeometry.GetTilesAlongSegment(Float3.Zero, Float3.One, -0.1f), "Negative width must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() => SegmentQueryGeometry.GetTilesAlongSegment(Float3.Zero, Float3.One, float.NaN), "NaN width must throw.");
+            AssertThrows<ArgumentOutOfRangeException>(() => SegmentQueryGeometry.GetTilesAlongSegment(new Float3(float.NaN, 0f, 0f), Float3.One, 0f), "NaN start must throw.");
+
+            // 5. CombatAction player-kill wire codec round-trip & malformed rejection
+            byte[] encoded = OnRailedWireProtocol.EncodePlayerKillRequest(1337);
+            Assert(encoded.Length == 5, "Expected 5-byte combat player-kill payload.");
+            Assert(OnRailedWireProtocol.TryDecodePlayerKillRequest(encoded, out int decodedId) && decodedId == 1337, "Failed decoding valid player-kill payload.");
+            Assert(!OnRailedWireProtocol.TryDecodePlayerKillRequest(new byte[] { 1, 0, 0, 0, 0 }, out _), "EntityId 0 must be rejected.");
+            Assert(!OnRailedWireProtocol.TryDecodePlayerKillRequest(new byte[] { 99, 1, 0, 0, 0 }, out _), "Unknown combat action kind must be rejected.");
+            Assert(!OnRailedWireProtocol.TryDecodePlayerKillRequest(new byte[] { 1, 2, 3 }, out _), "Short payload must be rejected.");
         }
 
         private static void AssertThrows<T>(Action action, string message) where T : Exception

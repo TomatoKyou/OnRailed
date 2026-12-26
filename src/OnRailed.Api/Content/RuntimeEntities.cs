@@ -69,6 +69,14 @@ namespace OnRailed.Api.Content
         /// <param name="filled"><c>true</c> to fill, <c>false</c> to empty.</param>
         /// <returns><c>true</c> if the item is a bucket and its state was updated.</returns>
         bool TrySetWaterBucketFilled(bool filled);
+
+        /// <summary>
+        /// Consumes water from a filled water bucket (sets empty, syncs in multiplayer, and optionally plays the bucket sound).
+        /// Returns <c>false</c> if this item is not a filled water bucket.
+        /// </summary>
+        /// <param name="playSound"><c>true</c> to play the vanilla bucket-use sound effect.</param>
+        /// <returns><c>true</c> if water was consumed.</returns>
+        bool TryConsumeWater(bool playSound = true);
     }
 
     /// <summary>
@@ -84,6 +92,9 @@ namespace OnRailed.Api.Content
 
         /// <summary>Gets whether this player is controlled by the companion bot AI.</summary>
         bool IsBot { get; }
+
+        /// <summary>Gets whether this player is currently dead or waiting to respawn.</summary>
+        bool IsDead { get; }
 
         /// <summary>Gets the player's current world position.</summary>
         Float3 WorldPosition { get; }
@@ -123,6 +134,13 @@ namespace OnRailed.Api.Content
         /// <param name="vanillaIconKey">Vanilla icon sprite key (e.g. <c>"Wood"</c>, <c>"Iron"</c>, <c>"Track"</c>).</param>
         /// <param name="durationSeconds">Display duration in seconds (&gt; 0).</param>
         void ShowSpeechIcon(string vanillaIconKey, float durationSeconds);
+
+        /// <summary>
+        /// Kills this player using the native death and respawn routine.
+        /// In multiplayer, automatically relays the kill request to the owning peer when invoked from the host.
+        /// </summary>
+        /// <returns><c>true</c> if the player was killed locally or a kill request was dispatched to the owning peer.</returns>
+        bool TryKill();
     }
 
     /// <summary>
@@ -157,6 +175,9 @@ namespace OnRailed.Api.Content
         /// <summary>Gets the snow or space-dust height on this tile (0 when clear).</summary>
         float SnowDepth { get; }
 
+        /// <summary>Gets the discrete snow or space-dust layer count on this tile (0..4).</summary>
+        int SnowLayers { get; }
+
         /// <summary>Gets the custom tile <see cref="ResourceId"/> when <see cref="Kind"/> is <see cref="TileKind.CustomTile"/>.</summary>
         ResourceId CustomTileId { get; }
     }
@@ -186,6 +207,25 @@ namespace OnRailed.Api.Content
 
         /// <summary>Gets whether the entity has not yet been destroyed/disposed.</summary>
         bool IsAlive { get; }
+
+        /// <summary>Gets the current hit points for creature entities (animals/enemies), or <c>-1</c> if not applicable.</summary>
+        int HitPoints { get; }
+
+        /// <summary>Gets whether this entity is dead or depleted.</summary>
+        bool IsDead { get; }
+
+        /// <summary>
+        /// Applies damage to a creature entity (animal or enemy) with native debris, SFX, and multiplayer sync.
+        /// </summary>
+        /// <param name="amount">Positive damage amount (&gt;= 1).</param>
+        /// <returns><c>true</c> if damage was applied.</returns>
+        bool TryDamage(int amount = 1);
+
+        /// <summary>
+        /// Immediately kills a creature entity (animal or enemy) with native debris, SFX, and multiplayer sync.
+        /// </summary>
+        /// <returns><c>true</c> if the entity was killed.</returns>
+        bool TryKill();
 
         /// <summary>Removes and destroys this entity from the world.</summary>
         void Destroy();
@@ -530,6 +570,40 @@ namespace OnRailed.Api.Content
 
         /// <summary>Clears one layer of snow or space dust at <paramref name="coord"/>.</summary>
         bool ClearSnowAt(TileCoord coord);
+
+        /// <summary>Clears snow or space dust at <paramref name="coord"/> (one layer or all remaining layers).</summary>
+        /// <param name="coord">Target tile coordinate.</param>
+        /// <param name="clearAllLayers"><c>true</c> to clear all snow layers at once; <c>false</c> to clear one layer.</param>
+        /// <returns><c>true</c> if snow was present and a clear effect was spawned.</returns>
+        bool ClearSnowAt(TileCoord coord, bool clearAllLayers);
+
+        /// <summary>
+        /// Queries all tiles intersected by the horizontal line segment from <paramref name="start"/> to <paramref name="end"/>,
+        /// ordered by distance along the segment.
+        /// </summary>
+        /// <param name="start">Segment start position in world space.</param>
+        /// <param name="end">Segment end position in world space.</param>
+        /// <param name="width">Optional beam width in tiles (&gt;= 0). When 0, returns tiles intersected by the center line.</param>
+        IReadOnlyList<ITileInfo> QueryTilesAlongSegment(Float3 start, Float3 end, float width = 0f);
+
+        /// <summary>
+        /// Queries dynamic world entities whose horizontal position lies within <paramref name="halfWidth"/> of the segment,
+        /// ordered by distance along the segment.
+        /// </summary>
+        /// <param name="start">Segment start position in world space.</param>
+        /// <param name="end">Segment end position in world space.</param>
+        /// <param name="halfWidth">Maximum perpendicular distance from the segment (&gt;= 0).</param>
+        /// <param name="kindFilter">Optional entity kind filter.</param>
+        IReadOnlyList<IWorldEntity> QueryEntitiesAlongSegment(Float3 start, Float3 end, float halfWidth, WorldEntityKind? kindFilter = null);
+
+        /// <summary>
+        /// Queries players whose horizontal position lies within <paramref name="halfWidth"/> of the segment,
+        /// ordered by distance along the segment.
+        /// </summary>
+        /// <param name="start">Segment start position in world space.</param>
+        /// <param name="end">Segment end position in world space.</param>
+        /// <param name="halfWidth">Maximum perpendicular distance from the segment (&gt;= 0).</param>
+        IReadOnlyList<IPlayer> QueryPlayersAlongSegment(Float3 start, Float3 end, float halfWidth);
 
         /// <summary>Places a rail track at <paramref name="coord"/>, optionally connecting it to <paramref name="connectToTrain"/>.</summary>
         bool TryPlaceRail(TileCoord coord, ITrain connectToTrain);

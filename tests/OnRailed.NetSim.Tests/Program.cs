@@ -48,6 +48,7 @@ namespace OnRailed.NetSim.Tests
             Run("Photon room-polling handshake & Lobby config sync without native 255/254 callbacks", TestPhotonRoomPollingHandshakeWithout255Callback);
             Run("Live UnrailedPC m.mF::a(Io) null-SimContext transpiler & ar() null-carriage guard", TestTrainNullSimContextRepositionGuardOnLiveBinary);
             Run("Dev 1-PC LocalLoopbackPhotonBridge live a.aP/k.kq hooks & a.an/a.aO struct integrity", TestLocalLoopbackPhotonBridgeOnLiveBinary);
+            Run("High-level World & Combat live anchor symbols (CreatureBase/Enemy/Animal/Npc) & remote player-kill relay", TestCombatSymbolsAndRemotePlayerKillRelay);
 
             Console.WriteLine();
             Console.WriteLine("NetSim Results: " + _passed + " passed, " + _failed + " failed.");
@@ -1204,6 +1205,123 @@ namespace OnRailed.NetSim.Tests
                 Environment.SetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvModeVar, prevRole);
                 Environment.SetEnvironmentVariable(LocalLoopbackPhotonBridge.EnvPortVar, prevPort);
                 session?.LogManager.FlushAndClose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void TestCombatSymbolsAndRemotePlayerKillRelay()
+        {
+            string exePath = Path.Combine(GameDir, "UnrailedGame.exe");
+            Assert(File.Exists(exePath), "UnrailedGame.exe not found at " + exePath);
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "onrailed_netsim_combat_" + Guid.NewGuid().ToString("N"));
+            RuntimeSession hostSession = null;
+            RuntimeSession clientSession = null;
+            try
+            {
+                // Part A: Live UnrailedPC anchor verification for CreatureBase / CreatureHitEffect / AnimalMarkerInterface / subclasses
+                byte[] pcBytes = UnrailedPackerDecryptor.ExtractUnrailedPcBytes(exePath);
+                Assembly unrailedPc = Assembly.Load(pcBytes);
+                ResolveEventHandler resolver = (s, e) => new AssemblyName(e.Name).Name == "UnrailedPC" ? unrailedPc : null;
+                AppDomain.CurrentDomain.AssemblyResolve += resolver;
+                try
+                {
+                    hostSession = CreateSimulatedSession(Path.Combine(tempDir, "host"), null);
+                    SymbolBindingManager symbols = SymbolBindingManager.LoadOrGenerate(hostSession, unrailedPc, pcBytes, logger: null);
+
+                    Type creatureBase = symbols.ResolveType(SymbolKeys.Types.CreatureBase);
+                    Type creatureHitEffect = symbols.ResolveType(SymbolKeys.Types.CreatureHitEffect);
+                    Type animalMarker = symbols.ResolveType(SymbolKeys.Types.AnimalMarkerInterface);
+                    Type wagonBase = symbols.ResolveType(SymbolKeys.Types.WagonBase);
+                    ConstructorInfo hitCtor = symbols.ResolveConstructor(SymbolKeys.Methods.CreatureHitEffectCtor);
+
+                    Assert(creatureBase != null, "CreatureBase (P.Pk) failed to resolve.");
+                    Assert(creatureHitEffect != null && hitCtor != null, "CreatureHitEffect (m.mE) failed to resolve.");
+                    Assert(animalMarker != null && animalMarker.IsInterface, "AnimalMarkerInterface (HF) failed to resolve.");
+
+                    string[] enemyKeys =
+                    {
+                        SymbolKeys.Types.CreatureEnemyCreep,
+                        SymbolKeys.Types.CreatureEnemyGhost1,
+                        SymbolKeys.Types.CreatureEnemyGhost2,
+                        SymbolKeys.Types.CreatureEnemyBandit,
+                        SymbolKeys.Types.CreatureEnemyBlob,
+                        SymbolKeys.Types.CreatureEnemyYeti
+                    };
+                    var seen = new HashSet<Type>();
+                    for (int i = 0; i < enemyKeys.Length; i++)
+                    {
+                        Type et = symbols.ResolveType(enemyKeys[i]);
+                        Assert(et != null, "Enemy anchor failed: " + enemyKeys[i]);
+                        Assert(creatureBase.IsAssignableFrom(et), enemyKeys[i] + " must derive from CreatureBase.");
+                        Assert(wagonBase == null || !wagonBase.IsAssignableFrom(et), enemyKeys[i] + " must NEVER be a WagonBase (fixes p.pF bug).");
+                        Assert(seen.Add(et), "Duplicate enemy type resolved for " + enemyKeys[i]);
+                    }
+
+                    string[] npcKeys =
+                    {
+                        SymbolKeys.Types.CreatureNpcSheriff,
+                        SymbolKeys.Types.CreatureNpcShopRobot,
+                        SymbolKeys.Types.CreatureNpcSupplyPlane
+                    };
+                    for (int i = 0; i < npcKeys.Length; i++)
+                    {
+                        Type nt = symbols.ResolveType(npcKeys[i]);
+                        Assert(nt != null && creatureBase.IsAssignableFrom(nt), "NPC anchor failed: " + npcKeys[i]);
+                        Assert(seen.Add(nt), "NPC collided with enemy type: " + npcKeys[i]);
+                    }
+
+                    string[] nonHfAnimalKeys =
+                    {
+                        SymbolKeys.Types.CreatureAnimalGoatSheep,
+                        SymbolKeys.Types.CreatureAnimalSheep,
+                        SymbolKeys.Types.CreatureAnimalSquirrel
+                    };
+                    for (int i = 0; i < nonHfAnimalKeys.Length; i++)
+                    {
+                        Type at = symbols.ResolveType(nonHfAnimalKeys[i]);
+                        Assert(at != null && creatureBase.IsAssignableFrom(at), "Non-HF animal anchor failed: " + nonHfAnimalKeys[i]);
+                        Assert(seen.Add(at), "Non-HF animal collided with enemy/NPC: " + nonHfAnimalKeys[i]);
+                    }
+                }
+                finally
+                {
+                    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                }
+
+                // Part B: Host -> Client Event 182 CombatAction player-kill relay + spoof protection
+                clientSession = CreateSimulatedSession(Path.Combine(tempDir, "client"), null);
+                var clientReceivedKills = new List<int>();
+                var hostReceivedKills = new List<int>();
+                clientSession.Multiplayer.RemotePlayerKillRequested += id => clientReceivedKills.Add(id);
+                hostSession.Multiplayer.RemotePlayerKillRequested += id => hostReceivedKills.Add(id);
+
+                var room = new SimulatedPhotonRoom();
+                room.AddPeer(1, isHost: true, hostSession);
+                SimulatedPeerTransport clientTransport = room.AddPeer(2, isHost: false, clientSession);
+                room.NotifyPeerJoined(2);
+                room.PumpAll();
+
+                bool sent = hostSession.Multiplayer.BroadcastPlayerKillRequest(777);
+                Assert(sent, "Host BroadcastPlayerKillRequest should succeed with verified client peer.");
+                room.PumpAll();
+                Assert(clientReceivedKills.Count == 1 && clientReceivedKills[0] == 777,
+                    "Client did not receive host-authoritative player-kill relay.");
+
+                // Spoof from client -> host must be dropped
+                byte[] spoofPayload = OnRailedWireProtocol.EncodePlayerKillRequest(999);
+                byte[] spoofFrame = OnRailedWireProtocol.EncodeChannelMessage(
+                    OnRailedEventCodes.ChannelReliable,
+                    OnRailedEventCodes.CombatActionChannel,
+                    spoofPayload);
+                clientTransport.SendToPeer(OnRailedEventCodes.ChannelReliable, spoofFrame, reliable: true, targetPeerId: 1);
+                room.PumpAll();
+                Assert(hostReceivedKills.Count == 0, "Host must drop spoofed onrailed:combat_action packet from client.");
+            }
+            finally
+            {
+                hostSession?.LogManager.FlushAndClose();
+                clientSession?.LogManager.FlushAndClose();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
